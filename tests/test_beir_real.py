@@ -5,10 +5,24 @@ import numpy as np
 import pytest
 
 from beir_real import (
-    ROUTING_FEATURES, BM25Index, LsaIndex, QueryRun, bootstrap_mean_ci,
-    download_dataset, error_analysis, evaluate_policy, load_beir,
-    paired_bootstrap, per_query_ndcg, policy_ranking, query_metrics, tokenize,
-    blend_fuse, rrf_fuse, tune_abstain_threshold, tune_tau,
+    ROUTING_FEATURES,
+    BM25Index,
+    LsaIndex,
+    QueryRun,
+    blend_fuse,
+    bootstrap_mean_ci,
+    download_dataset,
+    error_analysis,
+    evaluate_policy,
+    load_beir,
+    paired_bootstrap,
+    per_query_ndcg,
+    policy_ranking,
+    query_metrics,
+    rrf_fuse,
+    tokenize,
+    tune_abstain_threshold,
+    tune_tau,
 )
 
 DOCS = ["d1", "d2", "d3", "d4"]

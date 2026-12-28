@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "efficient-adaptive-retrieval"
+version = "0.3.0"
+description = "Budget-aware hybrid retrieval: BM25, LSA and MiniLM dense stages with adaptive routing, evaluated on BEIR SciFact and a controlled synthetic benchmark."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Huajian Jiang" }]
+keywords = ["information-retrieval", "bm25", "hybrid-search", "dense-retrieval", "beir", "adaptive-routing"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+  "License :: OSI Approved :: MIT License",
+]
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+# Full sentence-transformers stack (pulls in PyTorch).
+neural = ["sentence-transformers>=2.7"]
+# Lightweight alternative: same all-MiniLM-L6-v2 weights via the ONNX export
+# shipped in the model repository, mean-pooled and L2-normalised here.
+neural-onnx = ["onnxruntime>=1.17", "tokenizers>=0.15,<1.0", "huggingface-hub>=0.23"]
+figures = ["matplotlib>=3.8"]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+adaptive-retrieval = "efficient_adaptive_retrieval.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/huajianv587/efficient-adaptive-retrieval"
+Repository = "https://github.com/huajianv587/efficient-adaptive-retrieval"
+
+[tool.setuptools]
+py-modules = ["adaptive_retrieval", "beir_real", "evaluate", "evaluate_real", "evaluate_neural"]
+packages = ["efficient_adaptive_retrieval"]
+
+[tool.setuptools.package-dir]
+efficient_adaptive_retrieval = "src/efficient_adaptive_retrieval"
+
+[tool.setuptools.package-data]
+efficient_adaptive_retrieval = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]  # long docstrings/tables in the legacy modules
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true

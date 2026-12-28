@@ -1,1 +1,7 @@
+# Core runtime dependency (pinned for reproducibility of the recorded runs).
+# Optional extras are declared in pyproject.toml:
+#   pip install -e ".[neural-onnx]"  # MiniLM via ONNX (no PyTorch)
+#   pip install -e ".[neural]"       # MiniLM via sentence-transformers
+#   pip install -e ".[figures]"      # matplotlib figures
+#   pip install -e ".[dev]"          # pytest + ruff
 numpy==1.26.4

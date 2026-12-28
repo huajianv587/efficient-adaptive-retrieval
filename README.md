@@ -2,15 +2,81 @@
 
 When is it worth paying for a dense retrieval stage on top of BM25, and can a
 cheap per-query confidence signal decide that adaptively? This repository
-studies that question in two settings: a **real-data benchmark on BEIR
-SciFact** (primary, below) and a controlled **synthetic prototype** with
-exact cost certificates (secondary, further down). The headline real-data
-finding is negative in an informative way: with a TF-IDF/LSA dense stage,
-always-on blend fusion gains only +0.0027 nDCG@10 over BM25 (not significant,
-paired bootstrap p = 0.58), so a cost-aware router tuned on the tuning split
-rationally disables escalation at the stated cost penalty — while an oracle
-router shows at most +0.0135 nDCG@10 is available from per-query routing
-between these two rankers on this benchmark.
+studies that question on a **real-data benchmark (BEIR SciFact)** with two
+dense stages of very different strength — TF-IDF/LSA and
+`sentence-transformers/all-MiniLM-L6-v2` — plus a controlled **synthetic
+prototype** with exact cost certificates. Hyperparameters are tuned on the
+SciFact train qrels (809 queries) and frozen before the held-out test qrels
+(300 queries) are evaluated; every number below comes from a recorded run in
+[`results/`](results/).
+
+The answer depends on dense-stage quality, and both regimes are measured
+here. With the weak LSA stage, always-on blend fusion gains only +0.0027
+nDCG@10 over BM25 (not significant, paired bootstrap p = 0.58), so a
+cost-aware router tuned at the stated penalty rationally disables escalation.
+With MiniLM, union-candidate blend fusion gains **+0.0434 nDCG@10**
+(0.7100 vs 0.6666, 95% CI [+0.0221, +0.0651], Holm-adjusted p < 0.001), the
+tuned router escalates 90.7% of test queries and reaches 0.7121 — a
+difference from always-on fusion that is *not* significant (p = 0.74) — and
+an oracle router bounds per-query routing at 0.7309 while escalating only
+20.7% of queries. The gap between the tuned router and the oracle is the
+open problem this benchmark exposes: a single BM25-confidence threshold
+captures almost none of the available routing headroom once fusion is
+genuinely better than BM25.
+
+## Quickstart
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev,figures]"        # package, tests, figures
+.venv/bin/pip install -e ".[neural-onnx]"        # MiniLM via ONNX (no PyTorch)
+# or: .venv/bin/pip install -e ".[neural]"       # MiniLM via sentence-transformers
+
+make test          # 90 tests, no network or model download
+make beir          # BEIR SciFact, LSA dense stage   -> results/beir_scifact.*
+make neural        # BEIR SciFact, MiniLM dense stage -> results/beir_scifact_neural.*
+make synthetic     # synthetic prototype             -> results/results.*
+make figures       # render results/figures/*.png from the result JSONs
+```
+
+Equivalently, the installed CLI is `adaptive-retrieval {info,synthetic,beir,neural,figures}`
+(with `--config config.toml`, see [`config.example.toml`](config.example.toml)),
+and the flat scripts `evaluate.py` / `evaluate_real.py` / `evaluate_neural.py`
+remain runnable directly. BEIR data and model weights are downloaded at run
+time into the git-ignored `data/` directory and are never committed.
+
+## Headline Results (BEIR SciFact test, 300 queries, frozen thresholds)
+
+| Policy | Dense stage | nDCG@10 | Recall@10 | Recall@100 | Dense stage used | Mean cost units |
+|---|---|---|---|---|---|---|
+| BM25 only | — | 0.6666 | 0.7866 | 0.8826 | 0.0% | 2906.4 |
+| Dense only | LSA-256 | 0.4767 | 0.6371 | 0.8893 | 100.0% | 5183.0 |
+| Blend fusion (alpha=0.75) | LSA-256 | 0.6693 | 0.7981 | 0.8826 | 100.0% | 8089.4 |
+| Adaptive routing | LSA-256 | 0.6666 | 0.7866 | 0.8826 | 0.0% | 2906.4 |
+| Oracle routing (upper bound) | LSA-256 | 0.6801 | 0.8048 | 0.8826 | 9.3% | 3390.1 |
+| Dense only | MiniLM-L6-v2 | 0.6451 | 0.7833 | 0.9250 | 100.0% | 5183.0 |
+| RRF fusion | MiniLM-L6-v2 | 0.6883 | 0.8119 | 0.9577 | 100.0% | 8089.4 |
+| Union blend fusion (alpha=0.30) | MiniLM-L6-v2 | 0.7100 | 0.8189 | 0.9383 | 100.0% | 8089.4 |
+| Adaptive routing | MiniLM-L6-v2 | 0.7121 | 0.8222 | 0.9417 | 90.7% | 7605.6 |
+| Oracle routing (upper bound) | MiniLM-L6-v2 | 0.7309 | 0.8389 | 0.8950 | 20.7% | 3977.5 |
+
+Cost units are deterministic operation counts (BM25 postings visited + dense
+documents scored), defined in the Methods section; they are not FLOPs and
+exclude query-encoding cost, which is reported separately in the neural
+section. Oracle rows use the labels per query and are upper bounds on
+routing, not deployable systems.
+
+![Cost vs quality by policy and dense stage](results/figures/cost_vs_ndcg.png)
+
+*Figure 1 — Cost vs quality on the SciFact test split, from
+`results/beir_scifact.json` and `results/beir_scifact_neural.json`
+(regenerate with `make figures`). BM25 and adaptive-LSA coincide because the
+tuned LSA router never escalates.*
+
+![Paired-bootstrap differences vs BM25 for MiniLM-stage policies](results/figures/bootstrap_diffs_neural.png)
+
+*Figure 2 — Mean nDCG@10 differences vs BM25 with 95% paired-bootstrap CIs
+(10,000 resamples over test queries, seed 0), MiniLM stage.*
 
 ## Real-Data Benchmark: BEIR SciFact
 
@@ -88,7 +154,7 @@ API, no learned router.
 Full machine-readable output: [`results/beir_scifact.json`](results/beir_scifact.json);
 generated tables: [`results/beir_scifact.md`](results/beir_scifact.md).
 
-| Policy | nDCG@10 | Recall@10 | Recall@100 | Success@1 | MRR@10 | Escalated | Mean cost units | Mean latency (ms) | p95 latency (ms) |
+| Policy | nDCG@10 | Recall@10 | Recall@100 | Success@1 | MRR@10 | Dense stage used | Mean cost units | Mean latency (ms) | p95 latency (ms) |
 |---|---|---|---|---|---|---|---|---|---|
 | bm25_only | 0.6666 | 0.7866 | 0.8826 | 0.5467 | 0.6355 | 0.0% | 2906.4 | 8.71 | 39.33 |
 | dense_lsa_only | 0.4767 | 0.6371 | 0.8893 | 0.3200 | 0.4345 | 0.0% | 5183.0 | 2.39 | 2.18 |
@@ -208,7 +274,7 @@ pip install -r requirements.txt   # numpy==1.26.4 (pinned)
 python3 evaluate_real.py          # downloads BEIR data to data/ if absent,
                                   # tunes on train, evaluates test once,
                                   # writes results/beir_scifact.{json,md}
-python3 -m pytest tests/ -q       # 50 tests
+python3 -m pytest tests/ -q       # 90 tests (incl. package/CLI/neural mechanics)
 ```
 
 Seeds are fixed (LSA randomized SVD seed 0; bootstrap seed 0). Deterministic
@@ -217,6 +283,13 @@ vary by machine.
 
 ### Layout (real-data part)
 
+- `src/efficient_adaptive_retrieval/` — installable package: typed config
+  (`config.py`), logging (`logging_utils.py`), statistics (`stats.py`:
+  K-fold CV, Holm adjustment, paired effect sizes), dense encoders
+  (`dense.py`: MiniLM via ONNX or sentence-transformers, exact search,
+  union fusion), neural evaluation (`neural_eval.py`), figures
+  (`figures.py`) and the `adaptive-retrieval` CLI (`cli.py`).
+- `evaluate_neural.py` — neural-baseline run (MiniLM) as a single command.
 - `beir_real.py` — BEIR download/loader, BM25 index, TF-IDF/LSA dense index,
   blend/RRF fusion, adaptive + oracle routing, metrics, paired bootstrap,
   error analysis, abstention threshold tuning.
@@ -224,6 +297,128 @@ vary by machine.
 - `tests/test_beir_real.py` — loader, BM25/LSA, fusion, routing, oracle,
   bootstrap determinism, error-analysis and ablation-mechanics tests.
 - `results/beir_scifact.json` / `results/beir_scifact.md` — recorded run.
+
+## Neural Dense Baseline: all-MiniLM-L6-v2 on BEIR SciFact
+
+The LSA stage above is deliberately weak. This section repeats the identical
+protocol with a modern sentence-embedding model, which changes the routing
+economics qualitatively. Full machine-readable output:
+[`results/beir_scifact_neural.json`](results/beir_scifact_neural.json);
+generated tables: [`results/beir_scifact_neural.md`](results/beir_scifact_neural.md).
+
+### Model and backend (exact provenance)
+
+- **Model:** `sentence-transformers/all-MiniLM-L6-v2` (Apache-2.0), pinned
+  revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`, 384-dimensional
+  embeddings, maximum sequence length 256 tokens (longer abstracts are
+  truncated; mean corpus length is ~215 words, so truncation affects a
+  minority of documents).
+- **Recorded backend:** the `onnx/model.onnx` export shipped in the same
+  model repository (file sha256 recorded in the results JSON), run with
+  ONNX Runtime; attention-masked mean pooling and L2 normalisation — the
+  pooling configuration published for this model — are implemented in
+  [`src/efficient_adaptive_retrieval/dense.py`](src/efficient_adaptive_retrieval/dense.py).
+  This avoids a multi-gigabyte PyTorch install. The sentence-transformers
+  library is supported as an interchangeable backend
+  (`pip install -e ".[neural]"`, then `evaluate_neural.py --backend
+  sentence-transformers`); it was **not** the backend that produced the
+  recorded numbers, and small numeric differences between backends are
+  possible.
+- **Search:** exact brute-force cosine over all 5,183 documents, matching
+  the LSA protocol (no approximate index, so recall differences are model
+  differences, not ANN artefacts).
+- **Fusion variants:** BM25-candidate blend (as in the LSA study),
+  *union-candidate* blend (dense-only documents can enter the fused
+  ranking), and equal-weight RRF. Blend weight alpha is grid-searched over
+  0.00–1.00 in steps of 0.05 on the tuning split only; both blends select
+  alpha = 0.30 (i.e. 70% weight on the dense score — the opposite asymmetry
+  from the LSA stage, which selected alpha = 0.75).
+- **Adaptive routing:** escalate from BM25 to union fusion when the
+  normalised BM25 top-1 margin is below tau, with tau tuned on the tuning
+  split at lambda = 0.01 (tau = 0.5438). The oracle chooses per query
+  between BM25 and union fusion using the labels.
+
+### Results and interpretation
+
+Held-out test results are in the headline table above. Reading them
+honestly:
+
+1. **MiniLM alone does not beat BM25 on SciFact** (0.6451 vs 0.6666;
+   difference -0.0215, 95% CI [-0.0614, +0.0179], p = 0.28). Its
+   Recall@100 is higher (0.9250 vs 0.8826) and it has fewer
+   candidate-generation failures (22 vs 33 queries with no relevant
+   document in the top-100), but its top-1 precision is lower
+   (Success@1 0.5033 vs 0.5467). The two rankers make different errors,
+   which is exactly the situation where fusion helps.
+2. **Fusion is where the gain is.** Union blend reaches 0.7100
+   (+0.0434 over BM25, Holm-adjusted p < 0.001, paired Cohen's d = +0.23)
+   and beats the BM25-candidate blend (0.7081) and RRF (0.6883, not
+   significant vs BM25 after Holm adjustment, p = 0.19). Per query, union
+   fusion helps 62 queries, hurts 23 and is neutral on 215; 15 of BM25's
+   33 candidate-generation failures have a relevant document in the dense
+   top-10, so candidate-set expansion — impossible with the LSA stage —
+   now contributes.
+3. **The tuned router escalates almost everything** (90.7% of test
+   queries, 90.0% on the tuning split) because fusion's gain is large
+   relative to lambda = 0.01. It saves only 6.0% of cost units versus
+   always-on union fusion (7,606 vs 8,089), and its test nDCG@10 (0.7121)
+   is statistically indistinguishable from always-on fusion (difference
+   +0.0021, p = 0.74). At lambda = 0.02 / 0.05 the tuning split selects
+   70% / 60% escalation (train nDCG@10 0.7180 / 0.7157 vs 0.7202 at 90%).
+4. **Routing headroom remains large.** The oracle reaches 0.7309 while
+   escalating only 20.7% of queries (3,978 cost units). A single
+   BM25-margin threshold does not identify the queries where BM25 already
+   suffices; the routing-feature ablation (all thresholds tuned on train,
+   frozen for test) shows the same pattern for evidence, seen-term
+   fraction, query length and margin x evidence, although margin x
+   evidence descriptively reaches 0.7119 at 70.0% escalation on test —
+   reported as an ablation observation, not as the selected policy.
+5. **Hyperparameters are stable under cross-validation.** In 5-fold CV
+   inside the tuning split (alpha and tau re-tuned per fold), held-fold
+   nDCG@10 is 0.7192 +/- 0.0328 for union fusion, 0.7180 +/- 0.0327 for
+   adaptive routing and 0.6698 +/- 0.0379 for BM25; tuned alpha is
+   0.29 +/- 0.02 and tuned tau 0.45 +/- 0.09 (escalation 80.9% +/- 10.1%).
+
+![Lambda sensitivity](results/figures/lambda_sensitivity.png)
+
+*Figure 3 — Tuned escalation rate vs the cost penalty lambda (tuning split),
+for both dense stages. The LSA router switches off entirely by
+lambda = 0.01; the MiniLM router still escalates 60% of queries at
+lambda = 0.05.*
+
+![Failure categories](results/figures/error_categories.png)
+
+*Figure 4 — Best-relevant-document position for BM25 vs MiniLM dense on the
+test split. MiniLM fails less at candidate generation
+(`no_relevant_top100`: 7.3% vs 11.0%) and more at top-1 ranking
+(`success@1`: 50.3% vs 54.7%).*
+
+### Timing (recorded run, this machine)
+
+Corpus encoding took 880.2 s wall clock on a shared CPU (169.8 ms/document,
+batch-amortised, batch size 64); query encoding 20.9 ms/query and dense
+scan 2.3 ms/query, both batch-amortised on the test split; BM25 mean
+13.3 ms (p95 65.2 ms, pure Python). These latencies describe these
+implementations on this machine, not the algorithms in the abstract, and
+the deterministic cost units above exclude encoding. Any deployment
+comparison must add query-encoding cost to the dense stage and indexing
+cost to both stages.
+
+### Limits of the neural study
+
+- One small benchmark (5,183 documents, binary relevance, ~1.1 relevant
+  documents per query) and one embedding model, chosen for size and
+  licence clarity, not state-of-the-art quality. Larger or
+  domain-tuned retrievers, graded relevance, or larger corpora (where
+  ANN indexing changes dense-stage cost) may change every conclusion.
+- Exact search is used throughout; at larger corpus sizes the dense cost
+  model (one unit per document scored) would need an ANN recall/latency
+  trade-off that is not measured here.
+- The router is a single scalar threshold on BM25 confidence. The
+  oracle gap shows headroom exists; whether a learned router can capture
+  it without overfitting 809 tuning queries is not tested here.
+- Abstracts are truncated at 256 tokens for the dense stage while BM25
+  sees full text; this asymmetry is part of the measured system.
 
 ## Synthetic Prototype (Secondary)
 

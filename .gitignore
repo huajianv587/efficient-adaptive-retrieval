@@ -3,3 +3,9 @@ __pycache__/
 .pytest_cache/
 .venv/
 data/
+*.egg-info/
+build/
+dist/
+data/model-cache/
+*.onnx
+results/figures/*.tmp

@@ -1,0 +1,23 @@
+# Example experiment configuration. Copy to config.toml and pass
+#   adaptive-retrieval --config config.toml neural
+# or
+#   python3 evaluate_neural.py --config config.toml
+# Every value below is the default that reproduces the recorded runs.
+
+[experiment]
+data_dir = "data"
+results_dir = "results"
+lsa_dim = 256
+lam = 0.01          # escalation penalty: utility = nDCG@10 - lam * escalation_rate
+seed = 0
+n_bootstrap = 10000
+cv_folds = 5
+top_k = 100
+
+[neural]
+model_id = "sentence-transformers/all-MiniLM-L6-v2"
+revision = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+backend = "onnx"    # or "sentence-transformers"
+batch_size = 64
+max_seq_len = 256
+cache_dir = "data/model-cache"

@@ -160,7 +160,7 @@ def test_sparse_cosine_matches_dense_cosine(retriever):
     sparse_q = retriever._embed_sparse(tokens)
     for doc_id in (0, 40, 120, 250):
         dvec = retriever.doc_vectors[doc_id]
-        dense_cos = max(sum(q * d for q, d in zip(dense_q, dvec)), 0.0)
+        dense_cos = max(sum(q * d for q, d in zip(dense_q, dvec, strict=True)), 0.0)
         sparse_cos = retriever._sparse_cosine_pos(sparse_q, doc_id)
         assert math.isclose(dense_cos, sparse_cos, rel_tol=1e-12, abs_tol=1e-12)
 

@@ -43,13 +43,13 @@ HEADER = ("| Policy | nDCG@10 | Recall@10 | Recall@100 | Success@1 | MRR@10 | "
           "|---|---|---|---|---|---|---|---|---|---|")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-dir", type=Path, default=ROOT / "data")
     ap.add_argument("--lsa-dim", type=int, default=256)
     ap.add_argument("--lam", type=float, default=0.01,
                     help="escalation penalty in tuning utility")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     t_start = time.perf_counter()
     scifact = load_beir(download_dataset("scifact", args.data_dir))
