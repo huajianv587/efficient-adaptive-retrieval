@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.2.0 — 2026-12-28
+
+- Study 5 (`evaluate_extended.py`, `adaptive-retrieval extended`,
+  `results/beir_extended.*`): third BEIR dataset ArguAna (8,674 docs;
+  seeded half/half split of its 1,406 test queries, 703 tuning / 703
+  held-out, disclosed as not the official BEIR test set) alongside
+  SciFact and NFCorpus for all three dense stages, with transfer
+  between all three datasets.
+- Cross-encoder reranking stage: `cross-encoder/ms-marco-MiniLM-L6-v2`
+  (Apache-2.0, pinned revision, ONNX backend, 192-token pair budget)
+  reranking union-fusion candidates; always-rerank, adaptive
+  margin-routed rerank, and oracle bound per dataset. Depth/threshold
+  tuned on a deterministic subsample of at most 250 tuning queries per
+  dataset. Pair scores cached under `data/rerank-cache/` (git-ignored,
+  resumable in chunks).
+- Ablations: union candidate depth, fusion-weight sensitivity,
+  escalation-penalty (lambda) sweep, BM25 (k1, b) grid, rerank depth,
+  rerank candidate source. Latency/cost Pareto frontier per dataset
+  with reranked-pair cost sensitivity. Reranker per-query error
+  analysis (win/loss/tie, top-10/top-1 categories, examples).
+- Offline demo (`adaptive-retrieval demo`, built-in corpus, no
+  downloads), example notebook (`examples/demo.ipynb`),
+  `docs/reproducibility.md`, three new figures (three-dataset nDCG,
+  rerank depth, Pareto frontier).
+- Test suite expanded to 121 tests (reranking mechanics, Pareto
+  dominance, ArguAna split, score cache, demo), still fully offline.
+
 ## 1.1.0 — 2026-12-28
 
 - Cross-dataset generalisation (Study 4): BEIR NFCorpus (3,633 docs; dev

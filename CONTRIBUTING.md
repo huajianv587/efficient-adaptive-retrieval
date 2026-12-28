@@ -5,7 +5,7 @@
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,figures]"
-.venv/bin/pip install -e ".[neural-onnx]"   # MiniLM/bge runs (ONNX, no PyTorch)
+.venv/bin/pip install -e ".[neural-onnx]"   # MiniLM/bge/reranker runs (ONNX, no PyTorch)
 ```
 
 Or use Docker: `docker build -t efficient-adaptive-retrieval .` then
@@ -23,10 +23,12 @@ make test    # pytest; no network or model download required
 ## Evaluation protocol (please preserve it)
 
 - Hyperparameters are tuned on the tuning split only (SciFact train qrels,
-  NFCorpus dev qrels; synthetic dev split) and frozen before the held-out
-  split is evaluated. Calibrators and conformal quantiles are fitted on
-  out-of-fold tuning predictions, never on held-out labels. Transfer
-  settings are applied unchanged across datasets.
+  NFCorpus dev qrels, ArguAna seeded half split; synthetic dev split) and
+  frozen before the held-out split is evaluated. Calibrators and conformal
+  quantiles are fitted on out-of-fold tuning predictions, never on
+  held-out labels. Transfer settings are applied unchanged across
+  datasets. Reranker depth/threshold tuning uses at most 250 tuning
+  queries per dataset (disclosed subsample).
 - Report negative and non-significant results as measured; do not tune on
   the test split to make a policy look better.
 - Numbers in the README must come from a recorded run in `results/`

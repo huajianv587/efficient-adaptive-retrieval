@@ -33,6 +33,10 @@ MINILM_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 BGE_SMALL_MODEL_ID = "BAAI/bge-small-en-v1.5"
 BGE_SMALL_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+# Cross-encoder reranker added in 1.2.0 (Study 5): MS MARCO MiniLM-L6,
+# Apache-2.0, ONNX export in the model repository, single relevance logit.
+RERANKER_MODEL_ID = "cross-encoder/ms-marco-MiniLM-L6-v2"
+RERANKER_REVISION = "233902d25c440f23af6f7d6e94d2946bac0bee0a"
 
 
 @dataclass(frozen=True)
@@ -159,3 +163,20 @@ def load_config(path: str | Path | None = None) -> ExperimentConfig:
             experiment.setdefault(key, value)
     neural = _coerce(NeuralConfig, dict(raw.get("neural", {})))
     return _coerce(ExperimentConfig, {**experiment, "neural": neural})
+
+
+@dataclass(frozen=True)
+class RerankerConfig:
+    """Settings for the cross-encoder reranking stage (Study 5)."""
+
+    model_id: str = RERANKER_MODEL_ID
+    revision: str = RERANKER_REVISION
+    batch_size: int = 128
+    max_seq_len: int = 192  # query+document pair truncation budget
+    cache_dir: str = "data/model-cache"
+
+    def __post_init__(self) -> None:
+        if self.batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        if not 32 <= self.max_seq_len <= 512:
+            raise ValueError("max_seq_len must be in [32, 512]")

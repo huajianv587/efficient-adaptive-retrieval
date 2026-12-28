@@ -64,5 +64,5 @@ def test_figures_generated_from_json(tmp_path):
 def test_package_version_and_exports():
     import efficient_adaptive_retrieval as pkg
 
-    assert pkg.__version__ == "1.1.0"
+    assert pkg.__version__ == "1.2.0"
     assert pkg.load_config(None).lam == 0.01

@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--results-dir", default=None)
     ap.add_argument("--datasets", nargs="+", choices=list(DATASET_SPECS),
-                    default=list(DATASET_SPECS))
+                    default=["scifact", "nfcorpus"])
     ap.add_argument("--models", nargs="+", choices=list(MODEL_SPECS),
                     default=list(MODEL_SPECS))
     ap.add_argument("--lam", type=float, default=None,

@@ -4,16 +4,21 @@
 
 When is it worth paying for a dense retrieval stage on top of BM25, and can a
 cheap per-query confidence signal decide that adaptively? This repository
-studies that question on **real-data benchmarks (BEIR SciFact and
-NFCorpus)** with three dense stages of very different strength — TF-IDF/LSA,
-`sentence-transformers/all-MiniLM-L6-v2` and `BAAI/bge-small-en-v1.5` —
-plus a controlled **synthetic prototype** with exact cost certificates.
+studies that question on **real-data benchmarks (BEIR SciFact, NFCorpus
+and ArguAna)** with three dense stages of very different strength —
+TF-IDF/LSA, `sentence-transformers/all-MiniLM-L6-v2` and
+`BAAI/bge-small-en-v1.5` — plus a cross-encoder reranking stage and a
+controlled **synthetic prototype** with exact cost certificates.
 Hyperparameters are tuned on each dataset's tuning split (SciFact train
-809 queries; NFCorpus dev 324) and frozen before the held-out test qrels
-(300 / 323 queries) are evaluated; every number below comes from a recorded
-run in [`results/`](results/). Version 1.1.0 adds the second dataset, the
-stronger bge model, calibration/uncertainty-aware routing, cross-dataset
-transfer, single-query latency profiling, and a Dockerfile.
+809 queries; NFCorpus dev 324; ArguAna seeded half split 703) and frozen
+before the held-out qrels (300 / 323 / 703 queries) are evaluated; every
+number below comes from a recorded run in [`results/`](results/).
+Version 1.1.0 adds the second dataset, the stronger bge model,
+calibration/uncertainty-aware routing, cross-dataset transfer,
+single-query latency profiling, and a Dockerfile. Version 1.2.0 adds
+the third dataset (ArguAna), cross-encoder reranking with adaptive
+rerank routing, ablations, latency/cost Pareto analysis, an offline
+demo CLI and notebook, and reproducibility docs.
 
 The answer depends on dense-stage quality, and both regimes are measured
 here. With the weak LSA stage, always-on blend fusion gains only +0.0027
@@ -32,7 +37,16 @@ NFCorpus and with bge-small (SciFact union fusion 0.7251, calibrated
 router 0.7289 at 72.0% escalation, oracle 0.7726 at 25.3%; NFCorpus union
 0.3596 vs BM25 0.3091): a calibrated learned router captures a little of
 the headroom on SciFact, none reliably on NFCorpus, and tuned routing
-settings do not transfer reliably across datasets.
+settings do not transfer reliably across datasets. Study 5 (1.2.0)
+extends this to ArguAna (bge union fusion 0.4415 vs BM25 0.3191 on the
+held-out half) and adds a cross-encoder reranking stage — which, as
+measured here, does *not* help: always reranking the union top-5 with
+`ms-marco-MiniLM-L6-v2` significantly hurts SciFact (0.7008 vs 0.7251,
+Holm-adjusted p = 0.032) and ArguAna (0.4316 vs 0.4415, p = 0.010) and
+is neutral on NFCorpus, while the tuned adaptive rerank router mostly
+learns not to rerank. The oracle rerank bound (0.7498 / 0.3735 /
+0.4644) shows headroom exists, but the margin signal does not capture
+it.
 
 ## Contents
 
@@ -43,6 +57,7 @@ settings do not transfer reliably across datasets.
 - [Real-Data Benchmark: BEIR SciFact](#real-data-benchmark-beir-scifact) — weak LSA dense stage
 - [Neural Dense Baseline: all-MiniLM-L6-v2 on BEIR SciFact](#neural-dense-baseline-all-minilm-l6-v2-on-beir-scifact) — strong neural dense stage
 - [Cross-Dataset Generalisation, Calibrated Routing and Latency (1.1.0)](#cross-dataset-generalisation-calibrated-routing-and-latency-110) — NFCorpus, bge-small-en-v1.5, calibration/uncertainty, transfer, profiling, Docker
+- [Third Dataset, Cross-Encoder Reranking, Ablations and Pareto (1.2.0)](#third-dataset-cross-encoder-reranking-ablations-and-pareto-120) — ArguAna, ms-marco-MiniLM-L6-v2 reranker, adaptive rerank routing, ablations, Pareto frontier, demo
 - [Synthetic Prototype (Secondary)](#synthetic-prototype-secondary)
   - [What This Prototype Implements](#what-this-prototype-implements)
   - [Evaluation Protocol](#evaluation-protocol)
@@ -64,7 +79,7 @@ actually gains over BM25, how much of that gain a simple routing signal can
 capture, and what the dense stage costs relative to the gain.
 
 This repository measures those quantities directly, under a strict
-tune-on-train / test-once protocol, in four complementary studies:
+tune-on-train / test-once protocol, in five complementary studies:
 
 | Study | Data | Dense stage | What it isolates |
 |---|---|---|---|
@@ -72,6 +87,7 @@ tune-on-train / test-once protocol, in four complementary studies:
 | 2. Neural dense baseline | BEIR SciFact, identical protocol | `all-MiniLM-L6-v2` (384-dim, exact cosine) | Routing economics when fusion genuinely helps: the tuned router escalates almost everything, and the oracle shows the headroom a better router could capture |
 | 3. Synthetic prototype | Generated corpus (320 documents, 8 topics) | Hashing vectors (standard library only) | Exact, verifiable mechanics: impact-ordered postings, resumable two-stage traversal, MaxScore/WAND-style upper-bound certificates, evidence-based abstention |
 | 4. Cross-dataset generalisation (1.1.0) | BEIR SciFact + NFCorpus (3,633 docs; dev 324 tuning / test 323 held-out) | LSA-256, MiniLM-L6-v2, bge-small-en-v1.5 | Whether conclusions travel: stronger dense model, calibrated/uncertainty-aware routing, cross-dataset transfer of tuned settings, single-query latency profiling |
+| 5. Third dataset + reranking (1.2.0) | BEIR SciFact + NFCorpus + ArguAna (8,674 docs; seeded 703 tuning / 703 held-out half split) | LSA-256, MiniLM-L6-v2, bge-small-en-v1.5, plus `ms-marco-MiniLM-L6-v2` cross-encoder reranker | A third domain, a third (reranking) stage with its own adaptive routing, ablations, and latency/cost Pareto frontiers |
 
 Design principles applied throughout:
 
@@ -129,7 +145,18 @@ Key findings, stated compactly (full tables and caveats below):
    widths up to 0.89 nDCG. Query encoding dominates single-query latency
    (SciFact mean 32 ms MiniLM / 94 ms bge vs BM25 ~7–8 ms, dense scan
    ~2–3 ms, this contended machine).
-6. In the synthetic prototype, impact-ordered postings are the largest win
+6. Third dataset and reranking (1.2.0): on ArguAna's held-out half,
+   bge dense-only (0.4374) and union fusion (0.4415) far exceed BM25
+   (0.3191), margin routing *hurts* (0.4225 at 88.6% escalation — the
+   non-escalated queries are exactly where BM25 is worst), and
+   transferred margin thresholds fail badly in both directions.
+   Cross-encoder reranking of the union top-5 does not help on any
+   dataset as configured here (significantly negative on SciFact and
+   ArguAna, neutral on NFCorpus); the tuned rerank router escalates
+   0.0% / 12.4% / 13.4% of queries and matches union fusion. On the
+   cost/quality Pareto frontier, reranking appears only on NFCorpus
+   (by +0.0001 nDCG@10).
+7. In the synthetic prototype, impact-ordered postings are the largest win
    (5-seed held-out Top-1 0.965 ± 0.013 vs 0.887 ± 0.025 for `doc_id` order
    at a 60-posting budget), and exact upper-bound certificates trim
    escalations at identical accuracy with zero false positives in tests.
@@ -137,18 +164,19 @@ Key findings, stated compactly (full tables and caveats below):
 ## Architecture
 
 The system has one online path — BM25 first, escalate to dense fusion only
-when a confidence signal says so — and one offline path that tunes the
-fusion weight and routing threshold on the tuning split, freezes them, and
-evaluates the held-out split once. The synthetic prototype shares the same
+when a confidence signal says so, and (Study 5) escalate further to
+cross-encoder reranking only when the margin signal says so — and one
+offline path that tunes the fusion weight and routing thresholds on the
+tuning split, freezes them, and evaluates the held-out split once. The synthetic prototype shares the same
 two-stage shape, with posting budgets and exact upper-bound certificates in
 place of the dense scan.
 
 ```mermaid
 flowchart TD
     subgraph offline["Offline: tuning and evaluation (no test-set tuning)"]
-        TUNE["Tuning split<br/>SciFact train 809 / NFCorpus dev 324 queries<br/>(synthetic: dev split)"]
-        TUNE -->|"grid-search alpha and tau<br/>maximise nDCG@10 - lambda x escalation rate"| PARAMS["Frozen parameters<br/>alpha, tau, abstention threshold<br/>calibrated router (Platt/isotonic, OOF-fitted)"]
-        PARAMS --> EVAL["Held-out evaluation, once<br/>SciFact test 300 / NFCorpus test 323 queries<br/>+ transfer: source settings on other dataset"]
+        TUNE["Tuning split<br/>SciFact train 809 / NFCorpus dev 324 /<br/>ArguAna half 703 queries (synthetic: dev split)"]
+        TUNE -->|"grid-search alpha and tau<br/>maximise nDCG@10 - lambda x escalation rate"| PARAMS["Frozen parameters<br/>alpha, tau, abstention threshold<br/>calibrated router (Platt/isotonic, OOF-fitted)<br/>rerank depth + tau_rerank (Study 5)"]
+        PARAMS --> EVAL["Held-out evaluation, once<br/>SciFact test 300 / NFCorpus test 323 /<br/>ArguAna held-out half 703 queries<br/>+ transfer: source settings on other datasets"]
         EVAL --> OUT["results/*.json + generated *.md<br/>figures rendered from JSON"]
     end
 
@@ -158,12 +186,16 @@ flowchart TD
         CONF -->|"margin at least tau:<br/>BM25 is confident"| R1["Return BM25 ranking"]
         CONF -->|"margin below tau: escalate"| DENSE["Stage 2: dense scan, exact cosine<br/>LSA-256, MiniLM-L6-v2 or bge-small (384-dim)<br/>cost = documents scored"]
         DENSE --> FUSE["Fusion<br/>score blend (alpha) or RRF (k=60)<br/>BM25-candidate or union-candidate"]
-        FUSE --> R2["Return fused ranking"]
+        FUSE --> RCONF{"Rerank routing (Study 5)<br/>BM25 margin vs tau_rerank"}
+        RCONF -->|"confident"| R2["Return fused ranking"]
+        RCONF -->|"uncertain: escalate"| RERANK["Stage 3: cross-encoder rerank<br/>ms-marco-MiniLM-L6-v2, top-depth pairs<br/>cost = pairs scored + measured latency"]
+        RERANK --> R3["Return reranked ranking"]
         BM25 -.->|"seen-term fraction<br/>below threshold"| ABSTAIN["Abstain<br/>(out-of-scope)"]
     end
 
     PARAMS -.->|"alpha, tau"| CONF
     PARAMS -.->|"alpha"| FUSE
+    PARAMS -.->|"depth, tau_rerank"| RCONF
 ```
 
 Components and where they live:
@@ -173,25 +205,28 @@ Components and where they live:
 | BM25 index, TF-IDF/LSA index, blend/RRF fusion, routing, oracle, bootstrap, error analysis, abstention | [`beir_real.py`](beir_real.py) | Real-data benchmark core (pinned numpy only) |
 | MiniLM/bge encoders (ONNX or sentence-transformers, mean/CLS pooling, instruction prefixes), exact dense index, union fusion | [`src/efficient_adaptive_retrieval/dense.py`](src/efficient_adaptive_retrieval/dense.py) | Neural dense stage |
 | Neural evaluation protocol (tuning, CV, significance, reporting) | [`src/efficient_adaptive_retrieval/neural_eval.py`](src/efficient_adaptive_retrieval/neural_eval.py) | Study 2 runner |
-| Cross-dataset runner, transfer, embedding cache | [`src/efficient_adaptive_retrieval/cross_dataset.py`](src/efficient_adaptive_retrieval/cross_dataset.py) | Study 4 runner (SciFact + NFCorpus) |
+| Cross-dataset runner, transfer, embedding cache | [`src/efficient_adaptive_retrieval/cross_dataset.py`](src/efficient_adaptive_retrieval/cross_dataset.py) | Study 4 runner (SciFact + NFCorpus); ArguAna split for Study 5 |
+| Cross-encoder reranker (ONNX pair scoring) | [`src/efficient_adaptive_retrieval/reranker.py`](src/efficient_adaptive_retrieval/reranker.py) | Stage-3 reranking (Study 5) |
+| ArguAna combos, rerank study, ablations, Pareto, reranker error analysis | [`src/efficient_adaptive_retrieval/extended.py`](src/efficient_adaptive_retrieval/extended.py) | Study 5 runner |
+| Offline demo on a built-in corpus | [`src/efficient_adaptive_retrieval/demo.py`](src/efficient_adaptive_retrieval/demo.py) | `adaptive-retrieval demo`, notebook in `examples/` |
 | Logistic/gain routers, Platt/isotonic calibration, ECE/Brier/AUROC, conformal intervals | [`src/efficient_adaptive_retrieval/calibration.py`](src/efficient_adaptive_retrieval/calibration.py) | Calibration/uncertainty for routing |
 | Single-query latency profiling, machine context, index memory | [`src/efficient_adaptive_retrieval/profiling.py`](src/efficient_adaptive_retrieval/profiling.py) | Latency/resource profiling |
 | Typed configuration, logging, statistics (K-fold CV, Holm, effect sizes), figures, CLI | [`src/efficient_adaptive_retrieval/`](src/efficient_adaptive_retrieval/) | Installable package (`adaptive-retrieval` command) |
 | Synthetic corpus, impact-ordered index, resumable traversal, bound certificates, abstention | [`adaptive_retrieval.py`](adaptive_retrieval.py) | Study 3 prototype (standard library only) |
-| Single-command runners | [`evaluate.py`](evaluate.py), [`evaluate_real.py`](evaluate_real.py), [`evaluate_neural.py`](evaluate_neural.py), [`evaluate_cross_dataset.py`](evaluate_cross_dataset.py) | Reproduce each study |
+| Single-command runners | [`evaluate.py`](evaluate.py), [`evaluate_real.py`](evaluate_real.py), [`evaluate_neural.py`](evaluate_neural.py), [`evaluate_cross_dataset.py`](evaluate_cross_dataset.py), [`evaluate_extended.py`](evaluate_extended.py) | Reproduce each study |
 | Recorded results and figures | [`results/`](results/) | JSON + generated Markdown + PNG figures |
-| Tests (111, no network or model download) | [`tests/`](tests/) | Mechanics, determinism and protocol checks |
+| Tests (121, no network or model download) | [`tests/`](tests/) | Mechanics, determinism and protocol checks |
 
 Repository layout:
 
 ```text
 efficient-adaptive-retrieval/
 ├── README.md                  # this file (English + full Chinese translation)
-├── CHANGELOG.md               # version history (current: 1.1.0)
+├── CHANGELOG.md               # version history (current: 1.2.0)
 ├── Dockerfile                 # reproducible image; default CMD runs offline tests
 ├── CONTRIBUTING.md            # setup, checks, evaluation-protocol rules
 ├── LICENSE                    # MIT
-├── Makefile                   # test / synthetic / beir / neural / cross / figures / docker
+├── Makefile                   # test / demo / synthetic / beir / neural / cross / extended / figures / docker
 ├── pyproject.toml             # package metadata, extras, CLI entry point
 ├── requirements.txt           # pinned numpy for the recorded runs
 ├── config.example.toml        # experiment configuration (defaults = recorded runs)
@@ -201,18 +236,24 @@ efficient-adaptive-retrieval/
 ├── evaluate_real.py           # BEIR SciFact + LSA runner
 ├── evaluate_neural.py         # BEIR SciFact + MiniLM runner (Study 2)
 ├── evaluate_cross_dataset.py  # SciFact+NFCorpus, calibrated routing (Study 4)
+├── evaluate_extended.py       # +ArguAna, reranking, ablations, Pareto (Study 5)
+├── docs/reproducibility.md    # commands, protocol invariants, determinism
+├── examples/demo.ipynb        # offline demo + recorded-results inspection
 ├── src/efficient_adaptive_retrieval/
-│   ├── cli.py                 # adaptive-retrieval {info,synthetic,beir,neural,cross,figures}
+│   ├── cli.py                 # adaptive-retrieval {info,demo,synthetic,beir,neural,cross,extended,figures}
 │   ├── config.py              # typed experiment/neural configuration
 │   ├── dense.py               # MiniLM/bge encoders, exact index, union fusion
-│   ├── cross_dataset.py       # Study 4: NFCorpus, transfer, embedding cache
+│   ├── cross_dataset.py       # Study 4: NFCorpus, transfer, embedding cache; ArguAna split
+│   ├── reranker.py            # cross-encoder reranking stage (Study 5)
+│   ├── extended.py            # Study 5: ArguAna, reranking, ablations, Pareto
+│   ├── demo.py                # offline demo on a built-in corpus
 │   ├── calibration.py         # calibrated routing, conformal uncertainty
 │   ├── profiling.py           # single-query latency profiling
 │   ├── neural_eval.py         # neural-study protocol and reporting
 │   ├── stats.py               # K-fold CV, Holm adjustment, effect sizes
 │   ├── figures.py             # render results/figures/*.png from result JSONs
 │   └── logging_utils.py       # structured logging
-├── tests/                     # 111 tests, offline
+├── tests/                     # 121 tests, offline
 ├── results/                   # recorded JSON + Markdown tables + figures/
 └── data/                      # downloaded at run time, git-ignored, never committed
 ```
@@ -222,23 +263,30 @@ efficient-adaptive-retrieval/
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,figures]"        # package, tests, figures
-.venv/bin/pip install -e ".[neural-onnx]"        # MiniLM/bge via ONNX (no PyTorch)
+.venv/bin/pip install -e ".[neural-onnx]"        # MiniLM/bge/reranker via ONNX (no PyTorch)
 # or: .venv/bin/pip install -e ".[neural]"       # MiniLM via sentence-transformers
 
-make test          # 111 tests, no network or model download
+make test          # 121 tests, no network or model download
+make demo          # offline demo on a built-in corpus (no downloads)
 make beir          # BEIR SciFact, LSA dense stage   -> results/beir_scifact.*
 make neural        # BEIR SciFact, MiniLM dense stage -> results/beir_scifact_neural.*
 make cross         # SciFact+NFCorpus, LSA/MiniLM/bge, calibrated routing, profiling
                    #   -> results/beir_cross_dataset.* (embeddings cached in data/)
+make extended      # Study 5: +ArguAna, reranking, ablations, Pareto
+                   #   -> results/beir_extended.* (pair scores cached in data/)
 make synthetic     # synthetic prototype             -> results/results.*
 make figures       # render results/figures/*.png from the result JSONs
 ```
 
 Equivalently, the installed CLI is
-`adaptive-retrieval {info,synthetic,beir,neural,cross,figures}`
+`adaptive-retrieval {info,demo,synthetic,beir,neural,cross,extended,figures}`
 (with `--config config.toml`, see [`config.example.toml`](config.example.toml)),
 and the flat scripts `evaluate.py` / `evaluate_real.py` /
-`evaluate_neural.py` / `evaluate_cross_dataset.py` remain runnable directly.
+`evaluate_neural.py` / `evaluate_cross_dataset.py` / `evaluate_extended.py` remain runnable directly.
+See [`docs/reproducibility.md`](docs/reproducibility.md) for the full
+command list and protocol invariants, and
+[`examples/demo.ipynb`](examples/demo.ipynb) for a notebook version of
+the demo plus recorded-results inspection.
 BEIR data and model weights are downloaded at run time into the git-ignored
 `data/` directory and are never committed.
 
@@ -246,9 +294,9 @@ Docker (no local Python setup; the default command runs the offline tests):
 
 ```bash
 docker build -t efficient-adaptive-retrieval .
-docker run --rm efficient-adaptive-retrieval                 # 111 offline tests
+docker run --rm efficient-adaptive-retrieval                 # 121 offline tests
 docker run --rm -v "$PWD/results:/app/results" \
-    efficient-adaptive-retrieval adaptive-retrieval cross   # Study 4 (downloads data/models)
+    efficient-adaptive-retrieval adaptive-retrieval extended  # Study 5 (downloads data/models)
 ```
 
 ## Headline Results (BEIR SciFact test, 300 queries, frozen thresholds)
@@ -270,6 +318,8 @@ docker run --rm -v "$PWD/results:/app/results" \
 | Adaptive routing | bge-small-en-v1.5 | 0.7272 | 0.8546 | 0.9500 | 90.7% | 7605.6 |
 | Calibrated router (Platt) | bge-small-en-v1.5 | 0.7289 | 0.8512 | 0.9533 | 72.0% | 6638.1 |
 | Oracle routing (upper bound) | bge-small-en-v1.5 | 0.7726 | 0.8779 | 0.9117 | 25.3% | 4219.4 |
+| Union + cross-encoder rerank top-5, always (1.2.0) | bge + ms-marco-MiniLM-L6-v2 | 0.7008 | 0.8512 | 0.9500 | 100.0% reranked | 8089.4 + 5 pairs |
+| Union + adaptive rerank routing (1.2.0) | bge + ms-marco-MiniLM-L6-v2 | 0.7251 | 0.8512 | 0.9500 | 0.0% reranked | 8089.4 + 0 pairs |
 
 Cost units are deterministic operation counts (BM25 postings visited + dense
 documents scored), defined in the Methods section; they are not FLOPs and
@@ -485,7 +535,7 @@ pip install -r requirements.txt   # numpy==1.26.4 (pinned)
 python3 evaluate_real.py          # downloads BEIR data to data/ if absent,
                                   # tunes on train, evaluates test once,
                                   # writes results/beir_scifact.{json,md}
-python3 -m pytest tests/ -q       # 111 tests (incl. package/CLI/neural/calibration mechanics)
+python3 -m pytest tests/ -q       # 121 tests (incl. package/CLI/neural/calibration/reranking mechanics)
 ```
 
 Seeds are fixed (LSA randomized SVD seed 0; bootstrap seed 0). Deterministic
@@ -897,6 +947,285 @@ measured here).
   nothing here measures transfer to other domains, languages, or corpus
   scales.
 
+## Third Dataset, Cross-Encoder Reranking, Ablations and Pareto (1.2.0)
+
+Study 5 asks two further questions. First, do the conclusions travel to
+a third, structurally different dataset — BEIR ArguAna, where queries
+are long argumentative paragraphs and the relevant document is a
+counter-argument? Second, what happens when a third, much more
+expensive stage — a cross-encoder reranker scoring query/document
+pairs jointly — is added on top of union fusion, with its own adaptive
+routing decision? Full machine-readable output:
+[`results/beir_extended.json`](results/beir_extended.json); generated
+tables: [`results/beir_extended.md`](results/beir_extended.md).
+Reproduce with `make extended` (embeddings and reranker pair scores
+are cached under the git-ignored `data/`; the recorded run's wall
+clock was 6830 s including cache hits, on the machine
+recorded in the JSON).
+
+### Design and protocol disclosures
+
+- **ArguAna split.** ArguAna (8,674 documents, 1,406 queries) ships
+  only test qrels, so tuning/held-out are a deterministic seeded
+  (seed 0) half/half split of those queries: 703 tuning, 703 held-out,
+  disjoint. Held-out numbers below are therefore **not comparable to
+  published ArguAna test results**; they are comparable across policies
+  within this study, which is what the routing question needs.
+  SciFact/NFCorpus keep their official splits, and their Study 5
+  numbers reproduce Study 4 exactly (same protocol, cached embeddings).
+- **Reranker.** `cross-encoder/ms-marco-MiniLM-L6-v2` (Apache-2.0,
+  pinned revision `233902d25c440f23af6f7d6e94d2946bac0bee0a`, ONNX
+  export, raw relevance logit), 192-token query+document pair budget,
+  batch 128. It reranks the top-`depth` union-fusion candidates
+  (bge stage, alpha frozen from the full tuning split); candidates
+  below the depth keep their order, so Recall@100 is unchanged by
+  construction. Depth (grid 5/10/20) and the margin threshold
+  `tau_rerank` are tuned on a deterministic subsample of at most 250
+  tuning queries per dataset (compute budget, disclosed); on all three
+  datasets the tuner chose depth 5, the shallowest option — an early
+  sign the reranker was not helping on tuning data either.
+- **Cost accounting.** Base cost units are unchanged (BM25 postings +
+  dense documents scored). A reranked pair is not one cost unit in any
+  meaningful sense, so rerank policies report pairs/query and measured
+  single-query latency separately; Pareto conversions state the
+  assumed units-per-pair and are checked at 1/10/50/100.
+- **Latency profiling cap.** ArguAna single-query profiling covers the
+  first 200 held-out queries (197 after warmup; long queries make BM25
+  search itself slow), SciFact/NFCorpus their full test splits. The
+  profiled count is recorded in the JSON.
+
+### ArguAna results (held-out half, 703 queries)
+
+| Dense stage | alpha | BM25 | Dense | RRF | Union | Adaptive (esc.) | Calibrated (esc.) | Oracle (esc.) |
+|---|---|---|---|---|---|---|---|---|
+| TF-IDF/LSA-256 | 0.25 | 0.3191 | 0.3459 | 0.3480 | 0.3486 | 0.3436 (88.6%) | 0.3486 (100.0%) | 0.3873 (34.1%) |
+| all-MiniLM-L6-v2 | 0.50 | 0.3191 | 0.3633 | 0.3775 | 0.3895 | 0.3785 (88.6%) | 0.3897 (97.2%) | 0.4136 (41.5%) |
+| bge-small-en-v1.5 | 0.20 | 0.3191 | 0.4374 | 0.4042 | 0.4415 | 0.4225 (88.6%) | 0.4415 (100.0%) | 0.4640 (53.2%) |
+
+![Three-dataset nDCG@10 by dense stage and policy](results/figures/three_dataset_ndcg.png)
+
+*Figure — Held-out nDCG@10 for SciFact, NFCorpus and ArguAna by dense
+stage and policy, from `results/beir_extended.json` (regenerate with
+`make figures`). ArguAna is the seeded held-out half, not the official
+test set.*
+
+ArguAna is a dense-dominant regime, more extreme than SciFact: bge
+dense-only reaches 0.4374 against BM25's 0.3191, tuned alpha shifts
+back toward BM25 relative to SciFact/NFCorpus (0.20 vs 0.05) because
+lexical overlap still carries signal, and union fusion reaches 0.4415.
+Margin routing is actively harmful here (0.4225 at 88.6% escalation):
+the 11.4% of queries where BM25 looks confident are precisely where
+falling back to BM25-only costs the most, because a confident lexical
+match on a long argumentative query is often a same-stance document
+rather than the counter-argument. The calibrated router degenerates to
+100% escalation and matches union; the gain router reaches 0.4423.
+Macro-averaged over the three datasets (bge stage), union fusion is
+0.5087, calibrated routing 0.5100, oracle 0.5411 — the routing
+headroom persists, the simple signals still capture almost none of it.
+
+Transfer involving ArguAna is the clearest failure yet. Margin
+thresholds tuned on SciFact/NFCorpus (tau = 0.5438 / 0.2842) escalate
+only 6.3% / 2.1% of ArguAna held-out queries (ArguAna BM25 margins are
+large), collapsing adaptive quality to 0.3217 / 0.3184 — BM25 level —
+even though the transferred alpha alone would give union 0.4392.
+In the other direction, ArguAna's tau = 0.8384 escalates 100% of
+SciFact/NFCorpus queries. The margin distribution is a property of
+the dataset's query style, not a portable confidence scale; any
+deployed threshold needs per-collection recalibration. (Full transfer
+matrix for all dataset pairs and stages is in the JSON.)
+
+ArguAna latency (197 profiled held-out queries, bge stage, this
+contended machine): BM25 search mean 128.2 ms (long queries visit
+~64k postings on average — BM25 is no longer the cheap stage here),
+single-query encoding 233.9 ms, exact dense scan 6.2 ms mean
+(p50 1.8 ms). The cost-unit accounting shows the same inversion:
+mean BM25 cost is ~64,244 units/query against 8,674 for the dense
+scan, so on ArguAna the dense stage is cheaper than BM25 by this
+measure — one reason dense-only sits on the Pareto frontier below.
+
+### Cross-encoder reranking: a negative result, as configured
+
+| Dataset | Union (no rerank) | Rerank always (depth 5) | Adaptive rerank (rate) | Oracle rerank (rate) | Always − union [95% CI], Holm p |
+|---|---|---|---|---|---|
+| SciFact test (300) | 0.7251 | 0.7008 | 0.7251 (0.0%) | 0.7498 (9.3%) | -0.0242 [-0.0435, -0.0056], p = 0.032 |
+| NFCorpus test (323) | 0.3596 | 0.3597 | 0.3582 (12.4%) | 0.3735 (19.8%) | +0.0001 [-0.0080, +0.0076], p = 1.000 |
+| ArguAna held-out half (703) | 0.4415 | 0.4316 | 0.4427 (13.4%) | 0.4644 (17.1%) | -0.0098 [-0.0169, -0.0029], p = 0.010 |
+
+![Reranking quality vs pairs scored](results/figures/rerank_depth.png)
+
+*Figure — Always-rerank nDCG@10 by depth (0 = union fusion) with
+adaptive and oracle rerank points, per dataset, from
+`results/beir_extended.json`.*
+
+Always reranking the union top-5 **hurts** SciFact
+(-0.0242 nDCG@10, 95% CI [-0.0435, -0.0056], Holm p = 0.032) and
+ArguAna (-0.0098, [-0.0169, -0.0029], p = 0.010), and is neutral on
+NFCorpus (+0.0001, p = 1.0). Deeper reranking is worse, monotonically
+on SciFact (depth 10: 0.6934; 20: 0.6804) and ArguAna (0.4153;
+0.3934); NFCorpus peaks trivially at depth 10 (0.3600). Candidate
+source matters in the expected order (union > dense > BM25 candidates
+at depth 5 on all three datasets), but even the best source does not
+beat not reranking. The tuned adaptive rerank router responds
+rationally: it escalates 0.0% of SciFact queries (exactly matching
+union), 12.4% on NFCorpus (0.3582, slightly below union, not
+significant) and 13.4% on ArguAna (0.4427, +0.0012 over union, not
+significant, p = 0.20). The oracle rerank bound — rerank only where
+it helps — is 0.7498 / 0.3735 / 0.4644 at 9.3% / 19.8% / 17.1%
+rerank rates, so per-query headroom exists; the BM25 margin does not
+identify those queries.
+
+Per-query error analysis (always-rerank vs union, depth 5): SciFact
+28 wins / 48 losses / 224 ties, mean gain when winning +0.2655, mean
+loss when losing -0.3063, top-1 fixed 14 times and broken 30 times.
+ArguAna: 120 / 161 / 422, +0.1342 / -0.1430. NFCorpus: 64 / 54 / 205,
++0.0700 / -0.0825, top-1 fixed 27, broken 20 — the only dataset where
+the reranker's top-1 judgement is net positive, consistent with its
+neutral overall effect there. (At depth 5 the top-10 set cannot
+change, so all movement is reordering within the head.) Largest
+gain/loss examples with relevance patterns are in the JSON.
+
+Measured rerank latency (single query, depth 5, 40 held-out queries,
+all 5 pairs in batched ONNX calls): mean 302.0 ms SciFact, 262.1 ms
+NFCorpus, 334.2 ms ArguAna (p95 387–487 ms) on this contended
+machine — roughly an order of magnitude more than the dense stage's
+query encoding, for negative measured benefit here. Batch-amortised
+scoring throughput in the recorded run was ~17 pairs/s.
+
+Why might an MS MARCO cross-encoder hurt here? Plausible, untested
+contributors, stated as hypotheses rather than findings: domain shift
+(MS MARCO web passages vs scientific abstracts / nutrition / argument
+counter-stance relevance), the 192-token pair budget truncating long
+documents and ArguAna's long queries, depth limited to 20 by compute
+budget (reranking deeper candidate pools is where cross-encoders
+usually earn their cost, but depth 20 was already worse than depth 5
+here), and a strong bge union ranking leaving mostly hard cases in
+the head. A reranker fine-tuned in-domain, a larger pair budget, or
+score interpolation with the fusion score instead of pure reordering
+could change the sign; none is tested here, and the negative result
+is reported for the configuration actually run.
+
+### Ablations
+
+- **Union candidate depth** (per-stage top-k truncated before fusion,
+  frozen alpha, held-out): SciFact 0.7165 / 0.7190 / 0.7264 / 0.7251
+  at depth 10 / 20 / 50 / 100; NFCorpus 0.3542 / 0.3583 / 0.3583 /
+  0.3596; ArguAna 0.4329 / 0.4401 / 0.4424 / 0.4415. Depth 50 captures
+  essentially all of the fusion gain; depth 10 loses 0.006–0.009.
+  Recall@100 rises with depth as expected (e.g. SciFact 0.8862 at
+  depth 10 to 0.9650 at depth 50).
+- **Escalation penalty lambda** (tau retuned per lambda on tuning,
+  held-out reported, bge stage): SciFact is flat at 0.7272 until
+  lambda = 0.02, then *improves* slightly as escalation falls
+  (0.7277 at 72.3%, 0.7278 at 60.7% for lambda = 0.05) — the margin
+  router's non-escalated queries are not where fusion helps most.
+  NFCorpus and ArguAna are completely flat across the lambda grid:
+  the tuned tau does not move, so the penalty has no effect within
+  the tested range.
+- **Fusion weight alpha** (descriptive held-out curve): the tuned
+  alpha is also the held-out optimum on SciFact (0.05) and NFCorpus
+  (0.05); on ArguAna the held-out curve peaks at alpha = 0.15
+  (0.4429) vs the tuned 0.20 (0.4415), a small tuning/held-out gap.
+- **BM25 (k1, b) grid** (selection on tuning split, held-out
+  reported; the default (1.2, 0.75) is what every other study uses
+  and is not changed post hoc): SciFact's tuning-best is exactly the
+  default. NFCorpus tuning prefers (2.0, 0.4) (held-out 0.3114 vs
+  default 0.3091). ArguAna is strongly length-normalisation
+  sensitive: tuning-best (2.0, 1.0) reaches held-out 0.3675 vs the
+  default's 0.3191 — a +0.048 gap that says the default BM25
+  configuration, not BM25 itself, is part of ArguAna's lexical
+  weakness. Any ArguAna BM25 comparison should state (k1, b).
+
+### Latency/cost Pareto frontier
+
+Non-dominated deployable policies per dataset in (mean cost units,
+nDCG@10); oracle policies excluded (label-dependent). Reranker pairs
+converted at 50 units/pair; the frontier is unchanged at 1/10/100
+units/pair except for the cost coordinate of the two rerank points,
+because reranking is not quality-competitive here.
+
+**SciFact** (pair weight 50 units/pair; exact duplicates collapsed):
+
+| Policy | Mean cost units | nDCG@10 |
+|---|---|---|
+| lsa-256:bm25 | 2906.4 | 0.6666 |
+| lsa-256:calibrated_router_platt | 3182.8 | 0.6679 |
+| lsa-256:gain_router_lambda | 4167.6 | 0.6685 |
+| bge-small-en-v1.5:dense | 5183.0 | 0.7005 |
+| bge-small-en-v1.5:calibrated_router_isotonic | 6603.6 | 0.7289 |
+| bge-small-en-v1.5:gain_router_lambda | 7208.3 | 0.7293 |
+
+**NFCorpus** (pair weight 50 units/pair; exact duplicates collapsed):
+
+| Policy | Mean cost units | nDCG@10 |
+|---|---|---|
+| lsa-256:bm25 | 521.4 | 0.3091 |
+| lsa-256:gain_router_lambda | 2399.8 | 0.3220 |
+| lsa-256:calibrated_router_platt | 2579.7 | 0.3251 |
+| lsa-256:gain_router_positive | 3277.1 | 0.3302 |
+| bge-small-en-v1.5:dense | 3633.0 | 0.3461 |
+| bge-small-en-v1.5:adaptive | 3794.5 | 0.3549 |
+| bge-small-en-v1.5:gain_router_lambda | 4053.2 | 0.3577 |
+| bge-small-en-v1.5:gain_router_positive | 4098.2 | 0.3589 |
+| bge-small-en-v1.5:union | 4154.4 | 0.3596 |
+| bge-small-en-v1.5:rerank_always | 4404.4 | 0.3597 |
+
+**ArguAna held-out half** (pair weight 50 units/pair; exact duplicates collapsed):
+
+| Policy | Mean cost units | nDCG@10 |
+|---|---|---|
+| bge-small-en-v1.5:dense | 8674.0 | 0.4374 |
+| bge-small-en-v1.5:calibrated_router_isotonic | 72917.6 | 0.4380 |
+| bge-small-en-v1.5:gain_router_lambda | 73300.1 | 0.4423 |
+| bge-small-en-v1.5:rerank_adaptive_margin | 73506.3 | 0.4427 |
+
+![Pareto frontier by dataset](results/figures/pareto_frontier.png)
+
+*Figure — Cost/quality Pareto frontier per dataset (pair weight 50
+units/pair), from `results/beir_extended.json`.*
+
+Reading: on SciFact the frontier runs BM25 → LSA calibrated/gain
+routers → bge dense-only → bge calibrated/gain routers (0.7293 at
+7,208 units); always-on union fusion (0.7251 at 8,089) is dominated.
+On NFCorpus the frontier is longer and rerank-always appears at the
+top end by +0.0001 nDCG@10 at +250 units — a tie for practical
+purposes. On ArguAna, BM25-based policies are dominated outright
+(BM25's ~64k postings/query make it the expensive stage): the
+frontier is bge dense-only (0.4374 at 8,674 units) → calibrated/gain
+routers → adaptive rerank (0.4427 at 73,506 units, of which the
+rerank pairs are 34). The practical sweet spot differs by dataset
+by an order of magnitude in cost units, which is the argument for
+measuring cost per collection rather than assuming BM25 is cheap.
+
+### Demo and notebook
+
+`adaptive-retrieval demo` (or `make demo`) runs the routing mechanics
+offline on a 16-document built-in corpus — margin vs tau, escalation,
+cost accounting — with `--query`, `--tau` and `--alpha` options.
+[`examples/demo.ipynb`](examples/demo.ipynb) shows the same demo plus
+inspection of the recorded Study 5 JSON. Neither produces benchmark
+numbers; they illustrate mechanics only.
+
+### Limits of Study 5
+
+- ArguAna held-out numbers come from a seeded half split of the test
+  queries, not the official test set; absolute values are not
+  comparable to published ArguAna results, and the tuning half is
+  drawn from the same distribution as the held-out half by
+  construction.
+- The reranker result is for one MS MARCO cross-encoder, depth ≤ 20,
+  192-token pair budget, pure reordering of a bge union head, tuned
+  on ≤ 250 tuning queries per dataset. It does not show that
+  reranking in general, in-domain rerankers, deeper pools, or score
+  interpolation would not help.
+- Latencies are single-machine, contended-CPU measurements (load
+  average recorded in the JSON); rerank latency covers 40 queries per
+  dataset at depth 5. Cost units exclude query encoding and reranker
+  pair compute except where the pair conversion is stated.
+- Three small BEIR datasets, exact search, 256-token dense truncation
+  and tuning splits of 324–809 queries (703 for ArguAna) bound every
+  conclusion above; calibration and bootstrap intervals at these
+  sizes are wide.
+
 ## Synthetic Prototype (Secondary)
 
 The original controlled study: a pure-Python (standard library only)
@@ -1025,7 +1354,7 @@ python3 evaluate.py          # regenerates synthetic results/ tables
 
 ## Project Files, Contributing and Licence
 
-- [`CHANGELOG.md`](CHANGELOG.md) — version history; current version 1.1.0.
+- [`CHANGELOG.md`](CHANGELOG.md) — version history; current version 1.2.0.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup, checks (`make lint`,
   `make test`), and the evaluation-protocol rules contributors are asked to
   preserve (tune on the tuning split only, report negative results as
@@ -1037,18 +1366,20 @@ python3 evaluate.py          # regenerates synthetic results/ tables
 - [`results/`](results/) — recorded runs: `beir_scifact.{json,md}` (LSA
   study), `beir_scifact_neural.{json,md}` (MiniLM study),
   `beir_cross_dataset.{json,md}` (cross-dataset / calibrated-routing /
-  latency study, 1.1.0), `results.{json,md}` (synthetic prototype), and
-  `figures/*.png` rendered from the JSON files with `make figures`.
+  latency study, 1.1.0), `beir_extended.{json,md}` (ArguAna /
+  reranking / ablations / Pareto study, 1.2.0), `results.{json,md}`
+  (synthetic prototype), and `figures/*.png` rendered from the JSON
+  files with `make figures`.
 - [`Dockerfile`](Dockerfile) — reproducible image (Python 3.12 slim,
-  non-root user); the default command runs the 111 offline tests, and
-  `adaptive-retrieval cross` inside the image reproduces Study 4.
+  non-root user); the default command runs the 121 offline tests, and
+  `adaptive-retrieval extended` inside the image reproduces Study 5.
 - Data and model weights are downloaded at run time into the git-ignored
   `data/` directory and are never committed; see the data-and-licence notes
   in the real-data section before reusing any dataset.
 - Licence: [MIT](LICENSE) for the code in this repository. Dataset and
   model licences are separate and are documented where they are used
-  (BEIR SciFact / NFCorpus above; `all-MiniLM-L6-v2` is Apache-2.0,
-  `bge-small-en-v1.5` is MIT).
+  (BEIR SciFact / NFCorpus / ArguAna above; `all-MiniLM-L6-v2` and
+  `ms-marco-MiniLM-L6-v2` are Apache-2.0, `bge-small-en-v1.5` is MIT).
 
 ---
 
@@ -1060,14 +1391,17 @@ python3 evaluate.py          # regenerates synthetic results/ tables
 
 在 BM25 之上再付费运行一个稠密（dense）检索阶段，什么时候值得？一个廉价的
 逐查询置信度信号，能否自适应地做出这个决定？本仓库在**真实数据基准
-（BEIR SciFact 与 NFCorpus）**上研究这个问题，使用了三个强度差异很大的
-稠密阶段——TF-IDF/LSA、`sentence-transformers/all-MiniLM-L6-v2` 与
-`BAAI/bge-small-en-v1.5`——外加一个带精确成本证书的受控**合成原型**。
-超参数在每个数据集的调优集上调优（SciFact 训练集 809 条查询；NFCorpus
-dev 324 条），并在评估留出测试集 qrels（300 / 323 条查询）之前冻结；
-下文每一个数字都来自 [`results/`](results/) 中记录的一次运行。1.1.0 版
-新增第二个数据集、更强的 bge 模型、校准/不确定性感知路由、跨数据集
-迁移、单查询延迟剖析与 Dockerfile。
+（BEIR SciFact、NFCorpus 与 ArguAna）**上研究这个问题，使用了三个强度
+差异很大的稠密阶段——TF-IDF/LSA、`sentence-transformers/all-MiniLM-L6-v2`
+与 `BAAI/bge-small-en-v1.5`——外加一个交叉编码器重排序阶段和一个带精确
+成本证书的受控**合成原型**。超参数在每个数据集的调优集上调优（SciFact
+训练集 809 条查询；NFCorpus dev 324 条；ArguAna 种子半集划分 703 条），
+并在评估留出 qrels（300 / 323 / 703 条查询）之前冻结；下文每一个数字都
+来自 [`results/`](results/) 中记录的一次运行。1.1.0 版新增第二个数据集、
+更强的 bge 模型、校准/不确定性感知路由、跨数据集迁移、单查询延迟剖析与
+Dockerfile。1.2.0 版新增第三个数据集（ArguAna）、带自适应重排序路由的
+交叉编码器重排序、消融、延迟/成本 Pareto 分析、离线演示 CLI 与笔记本、
+以及可复现性文档。
 
 答案取决于稠密阶段的质量，两种情形在这里都被实测了。使用弱的 LSA 阶段时，
 常开的混合融合（blend fusion）相对 BM25 仅提升 +0.0027 nDCG@10（不显著，
@@ -1083,6 +1417,13 @@ NFCorpus 上和 bge-small 下复现了这一模式（SciFact 并集融合 0.7251
 路由器在 72.0% 升级率下 0.7289、预言机在 25.3% 升级率下 0.7726；NFCorpus
 并集 0.3596 vs BM25 0.3091）：校准的学习型路由器在 SciFact 上抓到一点
 提升空间，在 NFCorpus 上不可靠，且调优的路由设置不能可靠地跨数据集迁移。
+研究 5（1.2.0）把结论扩展到 ArguAna（留出半集上 bge 并集融合 0.4415，
+BM25 为 0.3191），并新增交叉编码器重排序阶段——而实测表明它*没有*
+帮助：用 `ms-marco-MiniLM-L6-v2` 常开重排序并集 top-5 会显著损害
+SciFact（0.7008 vs 0.7251，Holm 校正后 p = 0.032）和 ArguAna
+（0.4316 vs 0.4415，p = 0.010），在 NFCorpus 上中性；调优后的自适应
+重排序路由器大多学会不重排序。预言机重排序上限（0.7498 / 0.3735 /
+0.4644）表明提升空间存在，但间隔信号抓不住它。
 
 ## 目录
 
@@ -1093,6 +1434,7 @@ NFCorpus 上和 bge-small 下复现了这一模式（SciFact 并集融合 0.7251
 - [真实数据基准：BEIR SciFact](#真实数据基准beir-scifact)——弱 LSA 稠密阶段
 - [神经稠密基线：BEIR SciFact 上的 all-MiniLM-L6-v2](#神经稠密基线beir-scifact-上的-all-minilm-l6-v2)——强神经稠密阶段
 - [跨数据集泛化、校准路由与延迟（1.1.0）](#跨数据集泛化校准路由与延迟110)——NFCorpus、bge-small-en-v1.5、校准/不确定性、迁移、性能剖析、Docker
+- [第三个数据集、交叉编码器重排序、消融与 Pareto 分析（1.2.0）](#第三个数据集交叉编码器重排序消融与-pareto-分析120)——ArguAna、ms-marco-MiniLM-L6-v2 重排序器、自适应重排序路由、消融、Pareto 前沿、演示
 - [合成原型（次要）](#合成原型次要)
   - [该原型实现了什么](#该原型实现了什么)
   - [评估协议](#评估协议)
@@ -1110,7 +1452,7 @@ NFCorpus 上和 bge-small 下复现了这一模式（SciFact 并集融合 0.7251
 多少、以及稠密阶段的成本相对收益有多大。
 
 本仓库在严格的「训练集调优 / 测试集只评估一次」协议下，直接实测这些量，
-包含四项互补的研究：
+包含五项互补的研究：
 
 | 研究 | 数据 | 稠密阶段 | 它隔离出的结论 |
 |---|---|---|---|
@@ -1118,6 +1460,7 @@ NFCorpus 上和 bge-small 下复现了这一模式（SciFact 并集融合 0.7251
 | 2. 神经稠密基线 | BEIR SciFact，完全相同的协议 | `all-MiniLM-L6-v2`（384 维，精确余弦） | 融合确实有帮助时的路由经济学：调优后的路由器几乎对所有查询升级，而预言机显示更好的路由器能抓住的提升空间 |
 | 3. 合成原型 | 生成语料（320 篇文档，8 个主题） | 哈希向量（仅标准库） | 精确、可验证的机制：影响力排序的倒排表、可恢复的两阶段遍历、MaxScore/WAND 式上界证书、基于证据的弃权 |
 | 4. 跨数据集泛化（1.1.0） | BEIR SciFact + NFCorpus（3,633 篇文档；dev 324 条调优 / test 323 条留出） | LSA-256、MiniLM-L6-v2、bge-small-en-v1.5 | 结论能否迁移：更强的稠密模型、校准/不确定性感知路由、调优设置的跨数据集迁移、单查询延迟剖析 |
+| 5. 第三个数据集 + 重排序（1.2.0） | BEIR SciFact + NFCorpus + ArguAna（8,674 篇文档；种子 703 条调优 / 703 条留出半集划分） | LSA-256、MiniLM-L6-v2、bge-small-en-v1.5，外加 `ms-marco-MiniLM-L6-v2` 交叉编码器重排序器 | 第三个领域、带自身自适应路由的第三（重排序）阶段、消融、延迟/成本 Pareto 前沿 |
 
 贯穿全程的设计原则：
 
@@ -1164,7 +1507,15 @@ NFCorpus 上和 bge-small 下复现了这一模式（SciFact 并集融合 0.7251
    区间覆盖率 0.88–0.92、宽度最高 0.89 nDCG。查询编码主导单查询
    延迟（SciFact 平均 MiniLM 32 ms / bge 94 ms，BM25 约 7–8 ms，稠密
    扫描约 2–3 ms，本机有争用）。
-6. 在合成原型中，影响力排序的倒排表是最大的收益点（60 个倒排项预算下，
+6. 第三个数据集与重排序（1.2.0）：ArguAna 留出半集上，bge 仅稠密
+   （0.4374）与并集融合（0.4415）远超 BM25（0.3191），间隔路由反而
+   *有害*（88.6% 升级率下 0.4225——未升级的查询正是 BM25 最差之处），
+   迁移的间隔阈值在两个方向上都严重失败。交叉编码器重排序并集
+   top-5 在此处配置下对任何数据集都没有帮助（SciFact 与 ArguAna
+   显著为负，NFCorpus 中性）；调优后的重排序路由器对 0.0% / 12.4% /
+   13.4% 的查询升级，与并集融合持平。在成本/质量 Pareto 前沿上，
+   重排序只出现在 NFCorpus（以 +0.0001 nDCG@10）。
+7. 在合成原型中，影响力排序的倒排表是最大的收益点（60 个倒排项预算下，
    5 个种子的留出集 Top-1 为 0.965 ± 0.013，而 `doc_id` 顺序为
    0.887 ± 0.025），精确上界证书能在相同准确率下减少升级次数，且在测试
    中零假阳性。
@@ -1172,16 +1523,17 @@ NFCorpus 上和 bge-small 下复现了这一模式（SciFact 并集融合 0.7251
 ## 架构
 
 系统有一条在线路径——先跑 BM25，仅当置信度信号表明需要时才升级到稠密
-融合——和一条离线路径：在调优集上调优融合权重与路由阈值，冻结它们，
+融合，（研究 5）仅当间隔信号表明需要时才进一步升级到交叉编码器
+重排序——和一条离线路径：在调优集上调优融合权重与路由阈值，冻结它们，
 然后对留出集只评估一次。合成原型共享同样的两阶段形态，只是用倒排项预算
 和精确上界证书替代稠密扫描。
 
 ```mermaid
 flowchart TD
     subgraph offline["离线：调优与评估（不在测试集上调优）"]
-        TUNE["调优集<br/>SciFact 训练集 809 / NFCorpus dev 324 条查询<br/>（合成原型：dev 集）"]
-        TUNE -->|"网格搜索 alpha 与 tau<br/>最大化 nDCG@10 - lambda x 升级率"| PARAMS["冻结的参数<br/>alpha、tau、弃权阈值<br/>校准路由器（Platt/等渗，OOF 拟合）"]
-        PARAMS --> EVAL["留出集评估，仅一次<br/>SciFact 测试集 300 / NFCorpus 测试集 323 条查询<br/>+ 迁移：源设置用于另一数据集"]
+        TUNE["调优集<br/>SciFact 训练集 809 / NFCorpus dev 324 /<br/>ArguAna 半集 703 条查询（合成原型：dev 集）"]
+        TUNE -->|"网格搜索 alpha 与 tau<br/>最大化 nDCG@10 - lambda x 升级率"| PARAMS["冻结的参数<br/>alpha、tau、弃权阈值<br/>校准路由器（Platt/等渗，OOF 拟合）<br/>重排序深度 + tau_rerank（研究 5）"]
+        PARAMS --> EVAL["留出集评估，仅一次<br/>SciFact 测试集 300 / NFCorpus 测试集 323 /<br/>ArguAna 留出半集 703 条查询<br/>+ 迁移：源设置用于其他数据集"]
         EVAL --> OUT["results/*.json + 生成的 *.md<br/>图由 JSON 渲染"]
     end
 
@@ -1191,12 +1543,16 @@ flowchart TD
         CONF -->|"间隔不低于 tau：<br/>BM25 已自信"| R1["返回 BM25 排序"]
         CONF -->|"间隔低于 tau：升级"| DENSE["阶段 2：稠密扫描，精确余弦<br/>LSA-256、MiniLM-L6-v2 或 bge-small（384 维）<br/>成本 = 打分的文档数"]
         DENSE --> FUSE["融合<br/>分数混合（alpha）或 RRF（k=60）<br/>BM25 候选或并集候选"]
-        FUSE --> R2["返回融合排序"]
+        FUSE --> RCONF{"重排序路由（研究 5）<br/>BM25 间隔与 tau_rerank 比较"}
+        RCONF -->|"自信"| R2["返回融合排序"]
+        RCONF -->|"不确定：升级"| RERANK["阶段 3：交叉编码器重排序<br/>ms-marco-MiniLM-L6-v2，top-depth 对<br/>成本 = 打分的查询-文档对数 + 实测延迟"]
+        RERANK --> R3["返回重排序后的排序"]
         BM25 -.->|"已见词比例<br/>低于阈值"| ABSTAIN["弃权<br/>（域外查询）"]
     end
 
     PARAMS -.->|"alpha、tau"| CONF
     PARAMS -.->|"alpha"| FUSE
+    PARAMS -.->|"depth, tau_rerank"| RCONF
 ```
 
 组件及其位置：
@@ -1206,25 +1562,28 @@ flowchart TD
 | BM25 索引、TF-IDF/LSA 索引、混合/RRF 融合、路由、预言机、自助法、错误分析、弃权 | [`beir_real.py`](beir_real.py) | 真实数据基准核心（仅用固定版本的 numpy） |
 | MiniLM/bge 编码器（ONNX 或 sentence-transformers，均值/CLS 池化、指令前缀）、精确稠密索引、并集融合 | [`src/efficient_adaptive_retrieval/dense.py`](src/efficient_adaptive_retrieval/dense.py) | 神经稠密阶段 |
 | 神经评估协议（调优、交叉验证、显著性、报告） | [`src/efficient_adaptive_retrieval/neural_eval.py`](src/efficient_adaptive_retrieval/neural_eval.py) | 研究 2 的运行器 |
-| 跨数据集运行器、迁移、嵌入缓存 | [`src/efficient_adaptive_retrieval/cross_dataset.py`](src/efficient_adaptive_retrieval/cross_dataset.py) | 研究 4 运行器（SciFact + NFCorpus） |
+| 跨数据集运行器、迁移、嵌入缓存 | [`src/efficient_adaptive_retrieval/cross_dataset.py`](src/efficient_adaptive_retrieval/cross_dataset.py) | 研究 4 运行器（SciFact + NFCorpus）；研究 5 的 ArguAna 划分 |
+| 交叉编码器重排序器（ONNX 对打分） | [`src/efficient_adaptive_retrieval/reranker.py`](src/efficient_adaptive_retrieval/reranker.py) | 阶段 3 重排序（研究 5） |
+| ArguAna 组合、重排序研究、消融、Pareto、重排序器错误分析 | [`src/efficient_adaptive_retrieval/extended.py`](src/efficient_adaptive_retrieval/extended.py) | 研究 5 运行器 |
+| 内置语料上的离线演示 | [`src/efficient_adaptive_retrieval/demo.py`](src/efficient_adaptive_retrieval/demo.py) | `adaptive-retrieval demo`，笔记本在 `examples/` |
 | 逻辑/增益路由器、Platt/等渗校准、ECE/Brier/AUROC、共形区间 | [`src/efficient_adaptive_retrieval/calibration.py`](src/efficient_adaptive_retrieval/calibration.py) | 路由的校准/不确定性 |
 | 单查询延迟剖析、机器上下文、索引内存 | [`src/efficient_adaptive_retrieval/profiling.py`](src/efficient_adaptive_retrieval/profiling.py) | 延迟/资源剖析 |
 | 类型化配置、日志、统计（K 折交叉验证、Holm、效应量）、绘图、CLI | [`src/efficient_adaptive_retrieval/`](src/efficient_adaptive_retrieval/) | 可安装的包（`adaptive-retrieval` 命令） |
 | 合成语料、影响力排序索引、可恢复遍历、上界证书、弃权 | [`adaptive_retrieval.py`](adaptive_retrieval.py) | 研究 3 原型（仅标准库） |
-| 单命令运行器 | [`evaluate.py`](evaluate.py)、[`evaluate_real.py`](evaluate_real.py)、[`evaluate_neural.py`](evaluate_neural.py)、[`evaluate_cross_dataset.py`](evaluate_cross_dataset.py) | 复现每项研究 |
+| 单命令运行器 | [`evaluate.py`](evaluate.py)、[`evaluate_real.py`](evaluate_real.py)、[`evaluate_neural.py`](evaluate_neural.py)、[`evaluate_cross_dataset.py`](evaluate_cross_dataset.py)、[`evaluate_extended.py`](evaluate_extended.py) | 复现每项研究 |
 | 记录的结果与图 | [`results/`](results/) | JSON + 生成的 Markdown + PNG 图 |
-| 测试（111 个，无需网络或模型下载） | [`tests/`](tests/) | 机制、确定性与协议检查 |
+| 测试（121 个，无需网络或模型下载） | [`tests/`](tests/) | 机制、确定性与协议检查 |
 
 仓库布局：
 
 ```text
 efficient-adaptive-retrieval/
 ├── README.md                  # 本文件（英文 + 完整中文翻译）
-├── CHANGELOG.md               # 版本历史（当前：1.1.0）
+├── CHANGELOG.md               # 版本历史（当前：1.2.0）
 ├── Dockerfile                 # 可复现镜像；默认 CMD 运行离线测试
 ├── CONTRIBUTING.md            # 环境搭建、检查、评估协议规则
 ├── LICENSE                    # MIT
-├── Makefile                   # test / synthetic / beir / neural / cross / figures / docker
+├── Makefile                   # test / demo / synthetic / beir / neural / cross / extended / figures / docker
 ├── pyproject.toml             # 包元数据、可选依赖、CLI 入口
 ├── requirements.txt           # 记录运行所用的固定版本 numpy
 ├── config.example.toml        # 实验配置（默认值 = 记录的运行）
@@ -1234,18 +1593,24 @@ efficient-adaptive-retrieval/
 ├── evaluate_real.py           # BEIR SciFact + LSA 运行器
 ├── evaluate_neural.py         # BEIR SciFact + MiniLM 运行器（研究 2）
 ├── evaluate_cross_dataset.py  # SciFact+NFCorpus、校准路由（研究 4）
+├── evaluate_extended.py       # +ArguAna、重排序、消融、Pareto（研究 5）
+├── docs/reproducibility.md    # 命令、协议不变量、确定性
+├── examples/demo.ipynb        # 离线演示 + 记录结果查看
 ├── src/efficient_adaptive_retrieval/
-│   ├── cli.py                 # adaptive-retrieval {info,synthetic,beir,neural,cross,figures}
+│   ├── cli.py                 # adaptive-retrieval {info,demo,synthetic,beir,neural,cross,extended,figures}
 │   ├── config.py              # 类型化的实验/神经配置
 │   ├── dense.py               # MiniLM/bge 编码器、精确索引、并集融合
-│   ├── cross_dataset.py       # 研究 4：NFCorpus、迁移、嵌入缓存
+│   ├── cross_dataset.py       # 研究 4：NFCorpus、迁移、嵌入缓存；ArguAna 划分
+│   ├── reranker.py            # 交叉编码器重排序阶段（研究 5）
+│   ├── extended.py            # 研究 5：ArguAna、重排序、消融、Pareto
+│   ├── demo.py                # 内置语料上的离线演示
 │   ├── calibration.py         # 校准路由、共形不确定性
 │   ├── profiling.py           # 单查询延迟剖析
 │   ├── neural_eval.py         # 神经研究协议与报告
 │   ├── stats.py               # K 折交叉验证、Holm 校正、效应量
 │   ├── figures.py             # 由结果 JSON 渲染 results/figures/*.png
 │   └── logging_utils.py       # 结构化日志
-├── tests/                     # 111 个测试，离线运行
+├── tests/                     # 121 个测试，离线运行
 ├── results/                   # 记录的 JSON + Markdown 表格 + figures/
 └── data/                      # 运行时下载，git 忽略，从不提交
 ```
@@ -1255,32 +1620,38 @@ efficient-adaptive-retrieval/
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,figures]"        # 包、测试、绘图
-.venv/bin/pip install -e ".[neural-onnx]"        # 经 ONNX 使用 MiniLM/bge（无需 PyTorch）
+.venv/bin/pip install -e ".[neural-onnx]"        # 经 ONNX 使用 MiniLM/bge/重排序器（无需 PyTorch）
 # 或：.venv/bin/pip install -e ".[neural]"       # 经 sentence-transformers 使用 MiniLM
 
-make test          # 111 个测试，无需网络或模型下载
+make test          # 121 个测试，无需网络或模型下载
+make demo          # 内置语料上的离线演示（无需下载）
 make beir          # BEIR SciFact，LSA 稠密阶段   -> results/beir_scifact.*
 make neural        # BEIR SciFact，MiniLM 稠密阶段 -> results/beir_scifact_neural.*
 make cross         # SciFact+NFCorpus，LSA/MiniLM/bge、校准路由、剖析
                    #   -> results/beir_cross_dataset.*（嵌入缓存在 data/）
+make extended      # 研究 5：+ArguAna、重排序、消融、Pareto
+                   #   -> results/beir_extended.*（对打分缓存在 data/）
 make synthetic     # 合成原型                     -> results/results.*
 make figures       # 由结果 JSON 渲染 results/figures/*.png
 ```
 
 等价地，安装后的 CLI 是
-`adaptive-retrieval {info,synthetic,beir,neural,cross,figures}`
+`adaptive-retrieval {info,demo,synthetic,beir,neural,cross,extended,figures}`
 （可用 `--config config.toml`，见 [`config.example.toml`](config.example.toml)），
 扁平脚本 `evaluate.py` / `evaluate_real.py` / `evaluate_neural.py` /
-`evaluate_cross_dataset.py` 也可以直接运行。BEIR 数据和模型权重在运行时
+`evaluate_cross_dataset.py` / `evaluate_extended.py` 也可以直接运行。
+完整命令列表与协议不变量见 [`docs/reproducibility.md`](docs/reproducibility.md)，
+演示与记录结果查看的笔记本版本见 [`examples/demo.ipynb`](examples/demo.ipynb)。
+BEIR 数据和模型权重在运行时
 下载到被 git 忽略的 `data/` 目录，从不提交到仓库。
 
 Docker（无需本地 Python 环境；默认命令运行离线测试）：
 
 ```bash
 docker build -t efficient-adaptive-retrieval .
-docker run --rm efficient-adaptive-retrieval                 # 111 个离线测试
+docker run --rm efficient-adaptive-retrieval                 # 121 个离线测试
 docker run --rm -v "$PWD/results:/app/results" \
-    efficient-adaptive-retrieval adaptive-retrieval cross   # 研究 4（下载数据/模型）
+    efficient-adaptive-retrieval adaptive-retrieval extended  # 研究 5（下载数据/模型）
 ```
 
 ## 核心结果（BEIR SciFact 测试集，300 条查询，阈值已冻结）
@@ -1302,6 +1673,8 @@ docker run --rm -v "$PWD/results:/app/results" \
 | Adaptive routing | bge-small-en-v1.5 | 0.7272 | 0.8546 | 0.9500 | 90.7% | 7605.6 |
 | Calibrated router (Platt) | bge-small-en-v1.5 | 0.7289 | 0.8512 | 0.9533 | 72.0% | 6638.1 |
 | Oracle routing (upper bound) | bge-small-en-v1.5 | 0.7726 | 0.8779 | 0.9117 | 25.3% | 4219.4 |
+| Union + cross-encoder rerank top-5, always (1.2.0) | bge + ms-marco-MiniLM-L6-v2 | 0.7008 | 0.8512 | 0.9500 | 100.0% reranked | 8089.4 + 5 pairs |
+| Union + adaptive rerank routing (1.2.0) | bge + ms-marco-MiniLM-L6-v2 | 0.7251 | 0.8512 | 0.9500 | 0.0% reranked | 8089.4 + 0 pairs |
 
 成本单位是确定性的操作计数（BM25 访问的倒排项数 + 稠密阶段打分的文档数），
 定义见方法一节；它们不是 FLOPs，也不包含查询编码成本（编码成本在神经
@@ -1498,7 +1871,7 @@ pip install -r requirements.txt   # numpy==1.26.4（固定版本）
 python3 evaluate_real.py          # 若缺失则下载 BEIR 数据到 data/，
                                   # 在训练集调优，测试集只评估一次，
                                   # 写出 results/beir_scifact.{json,md}
-python3 -m pytest tests/ -q       # 111 个测试（含包/CLI/神经/校准机制）
+python3 -m pytest tests/ -q       # 121 个测试（含包/CLI/神经/校准/重排序机制）
 ```
 
 种子固定（LSA 随机化 SVD 种子 0；自助法种子 0）。确定性量（指标、成本
@@ -1851,6 +2224,242 @@ NFCorpus 用 486 s vs 837 s；BM25 索引构建约 1–2 s，384 维稠密矩阵
 - 迁移只在两个生物医学相邻的 BEIR 数据集之间测试；此处没有测量向
   其他领域、语言或语料规模的迁移。
 
+## 第三个数据集、交叉编码器重排序、消融与 Pareto 分析（1.2.0）
+
+研究 5 再问两个问题。第一，结论能否迁移到第三个结构不同的数据集——
+BEIR ArguAna，其查询是长篇论证段落、相关文档是反方论点？第二，在并集
+融合之上再加一个昂贵得多的第三阶段——逐对联合打分的交叉编码器
+重排序器——并为它单独做自适应路由决策，会发生什么？完整机器可读
+输出：[`results/beir_extended.json`](results/beir_extended.json)；
+生成的表格：[`results/beir_extended.md`](results/beir_extended.md)。
+用 `make extended` 复现（嵌入与重排序对打分缓存在被 git 忽略的
+`data/` 下；记录运行的墙钟时间为 6830 秒，含缓存命中，
+机器信息记录在 JSON 中）。
+
+### 设计与协议披露
+
+- **ArguAna 划分。** ArguAna（8,674 篇文档，1,406 条查询）只提供
+  测试集 qrels，因此调优/留出是这些查询的确定性种子（种子 0）
+  半集划分：703 条调优、703 条留出、不相交。下文留出数字因此
+  **不能与已发表的 ArguAna 测试结果比较**；它们在本研究内部的
+  策略之间可比，这正是路由问题所需要的。SciFact/NFCorpus 保留
+  官方划分，其研究 5 数字与研究 4 完全一致（相同协议、缓存嵌入）。
+- **重排序器。** `cross-encoder/ms-marco-MiniLM-L6-v2`（Apache-2.0，
+  固定版本 `233902d25c440f23af6f7d6e94d2946bac0bee0a`，ONNX 导出，
+  原始相关性 logit），192 token 查询+文档对预算，批大小 128。它
+  重排序并集融合候选的 top-`depth`（bge 阶段，alpha 由完整调优集
+  冻结）；深度之下的候选保持原序，因此 Recall@100 按构造不变。
+  深度（网格 5/10/20）与间隔阈值 `tau_rerank` 在每个数据集至多
+  250 条调优查询的确定性子样本上调优（计算预算，如实披露）；三个
+  数据集上调优器都选择了深度 5——最浅的选项——这本身就是重排序器
+  在调优数据上也没有帮助的早期迹象。
+- **成本核算。** 基础成本单位不变（BM25 倒排项 + 稠密打分文档数）。
+  一个重排序对在任何有意义的尺度上都不是一个成本单位，因此重排序
+  策略单独报告每查询对数与实测单查询延迟；Pareto 换算声明所假设
+  的每对单位数，并在 1/10/50/100 下核查。
+- **延迟剖析上限。** ArguAna 单查询剖析覆盖前 200 条留出查询
+  （预热后 197 条；长查询使 BM25 搜索本身就慢），SciFact/NFCorpus
+  为完整测试集。剖析条数记录在 JSON 中。
+
+### ArguAna 结果（留出半集，703 条查询）
+
+| 稠密阶段 | alpha | BM25 | 仅稠密 | RRF | 并集 | 自适应（升级率） | 校准（升级率） | 预言机（升级率） |
+|---|---|---|---|---|---|---|---|---|
+| TF-IDF/LSA-256 | 0.25 | 0.3191 | 0.3459 | 0.3480 | 0.3486 | 0.3436 (88.6%) | 0.3486 (100.0%) | 0.3873 (34.1%) |
+| all-MiniLM-L6-v2 | 0.50 | 0.3191 | 0.3633 | 0.3775 | 0.3895 | 0.3785 (88.6%) | 0.3897 (97.2%) | 0.4136 (41.5%) |
+| bge-small-en-v1.5 | 0.20 | 0.3191 | 0.4374 | 0.4042 | 0.4415 | 0.4225 (88.6%) | 0.4415 (100.0%) | 0.4640 (53.2%) |
+
+![三个数据集按稠密阶段与策略的 nDCG@10](results/figures/three_dataset_ndcg.png)
+
+*图 — SciFact、NFCorpus 与 ArguAna 按稠密阶段与策略的留出 nDCG@10，
+来自 `results/beir_extended.json`（用 `make figures` 重新生成）。
+ArguAna 为种子留出半集，不是官方测试集。*
+
+ArguAna 是稠密主导的情形，比 SciFact 更极端：bge 仅稠密达到 0.4374，
+BM25 为 0.3191；调优 alpha 相对 SciFact/NFCorpus 向 BM25 回移
+（0.20 vs 0.05），因为词法重叠仍携带信号；并集融合达到 0.4415。
+间隔路由在这里主动有害（88.6% 升级率下 0.4225）：BM25 看似自信的
+11.4% 查询，恰恰是退回纯 BM25 代价最大之处，因为长篇论证查询上的
+自信词法匹配往往是同立场文档而非反方论点。校准路由器退化为 100%
+升级、与并集持平；增益路由器达到 0.4423。三个数据集宏平均
+（bge 阶段）：并集融合 0.5087，校准路由 0.5100，预言机 0.5411——
+路由提升空间依然存在，简单信号依然几乎抓不住。
+
+涉及 ArguAna 的迁移是迄今最清晰的失败。在 SciFact/NFCorpus 上调优的
+间隔阈值（tau = 0.5438 / 0.2842）只对 6.3% / 2.1% 的 ArguAna 留出
+查询升级（ArguAna 的 BM25 间隔很大），使自适应质量塌陷到
+0.3217 / 0.3184——BM25 水平——尽管单独迁移 alpha 的并集本可达到
+0.4392。反方向上，ArguAna 的 tau = 0.8384 对 100% 的
+SciFact/NFCorpus 查询升级。间隔分布是数据集查询风格的属性，不是
+可移植的置信尺度；任何部署的阈值都需要按集合重新校准。（全部数据集
+对与阶段的完整迁移矩阵在 JSON 中。）
+
+ArguAna 延迟（197 条剖析的留出查询，bge 阶段，本机有争用）：BM25
+搜索平均 128.2 ms（长查询平均访问约 64k 个倒排项——在这里 BM25
+不再是廉价阶段），单查询编码 233.9 ms，精确稠密扫描平均 6.2 ms
+（p50 1.8 ms）。成本单位核算显示同样的反转：BM25 平均成本约
+64,244 单位/查询，稠密扫描为 8,674，因此在 ArguAna 上按此度量
+稠密阶段比 BM25 更便宜——这是仅稠密出现在下文 Pareto 前沿上的
+原因之一。
+
+### 交叉编码器重排序：此处配置下的负结果
+
+| 数据集 | 并集（不重排序） | 常开重排序（深度 5） | 自适应重排序（比率） | 预言机重排序（比率） | 常开 − 并集 [95% CI]，Holm p |
+|---|---|---|---|---|---|
+| SciFact 测试集（300） | 0.7251 | 0.7008 | 0.7251 (0.0%) | 0.7498 (9.3%) | -0.0242 [-0.0435, -0.0056]，p = 0.032 |
+| NFCorpus 测试集（323） | 0.3596 | 0.3597 | 0.3582 (12.4%) | 0.3735 (19.8%) | +0.0001 [-0.0080, +0.0076]，p = 1.000 |
+| ArguAna 留出半集（703） | 0.4415 | 0.4316 | 0.4427 (13.4%) | 0.4644 (17.1%) | -0.0098 [-0.0169, -0.0029]，p = 0.010 |
+
+![重排序质量与打分对数](results/figures/rerank_depth.png)
+
+*图 — 按深度的常开重排序 nDCG@10（0 = 并集融合），含自适应与预言机
+重排序点，按数据集，来自 `results/beir_extended.json`。*
+
+常开重排序并集 top-5 **损害** SciFact（-0.0242 nDCG@10，95% CI
+[-0.0435, -0.0056]，Holm p = 0.032）和 ArguAna（-0.0098，
+[-0.0169, -0.0029]，p = 0.010），在 NFCorpus 上中性（+0.0001，
+p = 1.0）。更深的重排序更差，在 SciFact（深度 10：0.6934；20：
+0.6804）和 ArguAna（0.4153；0.3934）上单调变差；NFCorpus 在深度
+10 处微不足道地见顶（0.3600）。候选来源的重要性顺序符合预期
+（深度 5 时三个数据集上都是并集 > 稠密 > BM25 候选），但即使最好的
+来源也不胜过不重排序。调优后的自适应重排序路由器理性地回应：
+对 0.0% 的 SciFact 查询升级（与并集完全一致），NFCorpus 12.4%
+（0.3582，略低于并集，不显著），ArguAna 13.4%（0.4427，相对并集
++0.0012，不显著，p = 0.20）。预言机重排序上限——只在有帮助处
+重排序——为 0.7498 / 0.3735 / 0.4644，重排序率 9.3% / 19.8% /
+17.1%，因此逐查询提升空间存在；BM25 间隔识别不出那些查询。
+
+逐查询错误分析（常开重排序 vs 并集，深度 5）：SciFact 28 胜 /
+48 负 / 224 平，获胜时平均增益 +0.2655，落败时平均损失 -0.3063，
+top-1 修正 14 次、破坏 30 次。ArguAna：120 / 161 / 422，
++0.1342 / -0.1430。NFCorpus：64 / 54 / 205，+0.0700 / -0.0825，
+top-1 修正 27 次、破坏 20 次——唯一重排序器 top-1 判断净为正的
+数据集，与它在那里的中性总体效应一致。（深度 5 时 top-10 集合
+不可能改变，因此所有变动都是头部内部的重排。）最大增益/损失
+示例及相关性模式在 JSON 中。
+
+实测重排序延迟（单查询，深度 5，40 条留出查询，5 对全部在批量
+ONNX 调用中打分）：本机有争用下平均 SciFact 302.0 ms、NFCorpus
+262.1 ms、ArguAna 334.2 ms（p95 387–487 ms）——约为稠密阶段查询
+编码的十倍，而此处实测收益为负。记录运行中批量摊销的打分吞吐
+约为 17 对/秒。
+
+为什么 MS MARCO 交叉编码器会在这里有害？以下是未检验的可能因素，
+作为假设而非发现陈述：领域偏移（MS MARCO 网页段落 vs 科学摘要 /
+营养 / 论证反立场相关性）、192 token 对预算截断长文档与 ArguAna
+的长查询、深度受计算预算限制在 20 以内（更深的候选池通常是交叉
+编码器挣回成本之处，但这里深度 20 已比深度 5 更差）、以及强 bge
+并集排序使头部只剩难例。域内微调的重排序器、更大的对预算、或与
+融合分数插值而非纯重排，都可能改变符号；这些都没有在此检验，
+负结果针对实际运行的配置报告。
+
+### 消融
+
+- **并集候选深度**（融合前截断每阶段 top-k，alpha 冻结，留出集）：
+  SciFact 在深度 10 / 20 / 50 / 100 时为 0.7165 / 0.7190 / 0.7264 /
+  0.7251；NFCorpus 0.3542 / 0.3583 / 0.3583 / 0.3596；ArguAna
+  0.4329 / 0.4401 / 0.4424 / 0.4415。深度 50 基本抓住全部融合
+  增益；深度 10 损失 0.006–0.009。Recall@100 随深度上升，符合
+  预期（如 SciFact 深度 10 时 0.8862，深度 50 时 0.9650）。
+- **升级惩罚 lambda**（每个 lambda 在调优集上重调 tau，报告留出集，
+  bge 阶段）：SciFact 在 lambda = 0.02 之前平坦于 0.7272，之后随
+  升级率下降反而略有*改善*（lambda = 0.05 时 72.3% 升级率下
+  0.7277，60.7% 下 0.7278）——间隔路由器未升级的查询并不是融合
+  帮助最大之处。NFCorpus 与 ArguAna 在整个 lambda 网格上完全
+  平坦：调优的 tau 不移动，因此惩罚在测试范围内没有作用。
+- **融合权重 alpha**（描述性留出曲线）：调优 alpha 同时也是
+  SciFact（0.05）与 NFCorpus（0.05）的留出最优；ArguAna 留出曲线
+  在 alpha = 0.15 见顶（0.4429），调优值为 0.20（0.4415），是
+  小的调优/留出差距。
+- **BM25 (k1, b) 网格**（在调优集上选择，报告留出集；默认值
+  (1.2, 0.75) 是其他所有研究使用的配置，不事后更改）：SciFact 的
+  调优最优恰好是默认值。NFCorpus 调优偏好 (2.0, 0.4)（留出
+  0.3114 vs 默认 0.3091）。ArguAna 对长度归一化高度敏感：调优
+  最优 (2.0, 1.0) 留出达到 0.3675，默认值为 0.3191——+0.048 的
+  差距表明，默认 BM25 配置而非 BM25 本身，是 ArguAna 词法弱势的
+  一部分。任何 ArguAna BM25 比较都应声明 (k1, b)。
+
+### 延迟/成本 Pareto 前沿
+
+每个数据集上在（平均成本单位，nDCG@10）中非支配的可部署策略；
+预言机策略被排除（依赖标签）。重排序对按 50 单位/对换算；前沿在
+1/10/100 单位/对下不变，只有两个重排序点的成本坐标变化，因为
+重排序在这里的质量不具竞争力。
+
+**SciFact**（每对权重 50 单位；完全重复项已折叠）：
+
+| 策略 | 平均成本单位 | nDCG@10 |
+|---|---|---|
+| lsa-256:bm25 | 2906.4 | 0.6666 |
+| lsa-256:calibrated_router_platt | 3182.8 | 0.6679 |
+| lsa-256:gain_router_lambda | 4167.6 | 0.6685 |
+| bge-small-en-v1.5:dense | 5183.0 | 0.7005 |
+| bge-small-en-v1.5:calibrated_router_isotonic | 6603.6 | 0.7289 |
+| bge-small-en-v1.5:gain_router_lambda | 7208.3 | 0.7293 |
+
+**NFCorpus**（每对权重 50 单位；完全重复项已折叠）：
+
+| 策略 | 平均成本单位 | nDCG@10 |
+|---|---|---|
+| lsa-256:bm25 | 521.4 | 0.3091 |
+| lsa-256:gain_router_lambda | 2399.8 | 0.3220 |
+| lsa-256:calibrated_router_platt | 2579.7 | 0.3251 |
+| lsa-256:gain_router_positive | 3277.1 | 0.3302 |
+| bge-small-en-v1.5:dense | 3633.0 | 0.3461 |
+| bge-small-en-v1.5:adaptive | 3794.5 | 0.3549 |
+| bge-small-en-v1.5:gain_router_lambda | 4053.2 | 0.3577 |
+| bge-small-en-v1.5:gain_router_positive | 4098.2 | 0.3589 |
+| bge-small-en-v1.5:union | 4154.4 | 0.3596 |
+| bge-small-en-v1.5:rerank_always | 4404.4 | 0.3597 |
+
+**ArguAna 留出半集**（每对权重 50 单位；完全重复项已折叠）：
+
+| 策略 | 平均成本单位 | nDCG@10 |
+|---|---|---|
+| bge-small-en-v1.5:dense | 8674.0 | 0.4374 |
+| bge-small-en-v1.5:calibrated_router_isotonic | 72917.6 | 0.4380 |
+| bge-small-en-v1.5:gain_router_lambda | 73300.1 | 0.4423 |
+| bge-small-en-v1.5:rerank_adaptive_margin | 73506.3 | 0.4427 |
+
+![按数据集的 Pareto 前沿](results/figures/pareto_frontier.png)
+
+*图 — 按数据集的成本/质量 Pareto 前沿（每对权重 50 单位），来自
+`results/beir_extended.json`。*
+
+解读：SciFact 前沿为 BM25 → LSA 校准/增益路由器 → bge 仅稠密 →
+bge 校准/增益路由器（7,208 单位下 0.7293）；常开并集融合
+（8,089 单位下 0.7251）被支配。NFCorpus 前沿更长，常开重排序以
++0.0001 nDCG@10、多 250 单位出现在顶端——实际等同于平局。
+ArguAna 上基于 BM25 的策略被整体支配（BM25 约 64k 倒排项/查询使
+它成为昂贵阶段）：前沿为 bge 仅稠密（8,674 单位下 0.4374）→
+校准/增益路由器 → 自适应重排序（73,506 单位下 0.4427，其中重排序
+对占 34 单位）。实际甜点按数据集相差一个数量级的成本单位，这正是
+要按集合实测成本、而非假设 BM25 廉价的理由。
+
+### 演示与笔记本
+
+`adaptive-retrieval demo`（或 `make demo`）在 16 篇文档的内置语料上
+离线运行路由机制——间隔与 tau、升级、成本核算——带 `--query`、
+`--tau` 与 `--alpha` 选项。[`examples/demo.ipynb`](examples/demo.ipynb)
+展示同一演示并查看记录的研究 5 JSON。两者都不产生基准数字；它们
+只说明机制。
+
+### 研究 5 的局限
+
+- ArguAna 留出数字来自测试查询的种子半集划分，不是官方测试集；
+  绝对值不能与已发表的 ArguAna 结果比较，且调优半集按构造与留出
+  半集同分布。
+- 重排序结果针对一个 MS MARCO 交叉编码器、深度 ≤ 20、192 token
+  对预算、对 bge 并集头部的纯重排、在每个数据集至多 250 条调优
+  查询上调优。它不表明重排序总体、域内重排序器、更深候选池或分数
+  插值不会有帮助。
+- 延迟是单机、有争用 CPU 的实测（负载记录在 JSON 中）；重排序延迟
+  覆盖每个数据集深度 5 的 40 条查询。成本单位不含查询编码与重排序
+  对计算，除非声明了对换算。
+- 三个小型 BEIR 数据集、精确搜索、256 token 稠密截断、324–809 条
+  查询的调优集（ArguAna 703 条）限定了上文每个结论；此规模下校准
+  与自助区间都很宽。
+
 ## 合成原型（次要）
 
 最初的受控研究：一个纯 Python（仅标准库）原型，包含影响力排序的倒排表、
@@ -2040,7 +2649,7 @@ python3 evaluate.py          # 重新生成合成结果表
 
 ## 项目文件、贡献与许可
 
-- [`CHANGELOG.md`](CHANGELOG.md) —— 版本历史；当前版本 1.1.0。
+- [`CHANGELOG.md`](CHANGELOG.md) —— 版本历史；当前版本 1.2.0。
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) —— 环境搭建、检查
   （`make lint`、`make test`），以及请贡献者保留的评估协议规则（只在
   调优集上调优、负结果按实测报告、README 数字必须来自 `results/` 中
@@ -2052,13 +2661,15 @@ python3 evaluate.py          # 重新生成合成结果表
 - [`results/`](results/) —— 记录的运行：`beir_scifact.{json,md}`（LSA
   研究）、`beir_scifact_neural.{json,md}`（MiniLM 研究）、
   `beir_cross_dataset.{json,md}`（跨数据集/校准路由/延迟研究，1.1.0）、
+  `beir_extended.{json,md}`（ArguAna/重排序/消融/Pareto 研究，1.2.0）、
   `results.{json,md}`（合成原型），以及用 `make figures` 由 JSON 文件
   渲染的 `figures/*.png`。
 - [`Dockerfile`](Dockerfile) —— 可复现镜像（Python 3.12 slim、非 root
-  用户）；默认命令运行 111 个离线测试，镜像内运行
-  `adaptive-retrieval cross` 可复现研究 4。
+  用户）；默认命令运行 121 个离线测试，镜像内运行
+  `adaptive-retrieval extended` 可复现研究 5。
 - 数据和模型权重在运行时下载到被 git 忽略的 `data/` 目录，从不提交；
   复用任何数据集前，见真实数据一节的数据与许可说明。
 - 许可：本仓库代码为 [MIT](LICENSE)。数据集和模型许可是独立的，在使用
-  处文档说明（上文 BEIR SciFact / NFCorpus；`all-MiniLM-L6-v2` 为
-  Apache-2.0，`bge-small-en-v1.5` 为 MIT）。
+  处文档说明（上文 BEIR SciFact / NFCorpus / ArguAna；
+  `all-MiniLM-L6-v2` 与 `ms-marco-MiniLM-L6-v2` 为 Apache-2.0，
+  `bge-small-en-v1.5` 为 MIT）。

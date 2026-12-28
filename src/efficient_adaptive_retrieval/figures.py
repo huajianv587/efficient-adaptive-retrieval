@@ -234,5 +234,87 @@ def make_figures(results_dir: str | Path = "results") -> list[Path]:
         plt.close(fig)
         written.append(path)
 
+
+    # 8) Study 5 (1.2.0): three-dataset nDCG, rerank depth, Pareto frontier.
+    extended = _load(results_dir, "beir_extended.json")
+    if extended:
+        combos = extended["combos"]
+        datasets = ["scifact", "nfcorpus", "arguana"]
+        models = ["lsa-256", "minilm-l6-v2", "bge-small-en-v1.5"]
+        policies = [("bm25", "BM25"), ("dense", "Dense only"),
+                    ("union", "Union fusion"), ("adaptive", "Adaptive (margin)"),
+                    ("calibrated_router_platt", "Calibrated router"),
+                    ("oracle", "Oracle")]
+        fig, axes = plt.subplots(1, 3, figsize=(11, 4.5), sharey=True)
+        for ax, dataset in zip(axes, datasets, strict=True):
+            x = range(len(models))
+            width = 0.8 / len(policies)
+            for j, (policy, label) in enumerate(policies):
+                values = [combos[f"{dataset}__{m}"]["test_heldout"][policy]["ndcg@10"]
+                          for m in models]
+                ax.bar([i + (j - len(policies) / 2 + 0.5) * width for i in x],
+                       values, width=width, label=label)
+            ax.set_xticks(list(x),
+                          [combos[f"{dataset}__{m}"]["dense_stage"]["label"]
+                           for m in models], fontsize=7, rotation=18)
+            ax.set_title(combos[f"{dataset}__{models[0]}"]["dataset"]["label"]
+                         + " held-out")
+            ax.grid(alpha=0.3, axis="y")
+        axes[0].set_ylabel("nDCG@10 (held-out)")
+        axes[0].legend(fontsize=7)
+        fig.suptitle("Three-dataset generalisation by dense stage and policy")
+        fig.tight_layout()
+        path = out_dir / "three_dataset_ndcg.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        written.append(path)
+
+        # 9) Rerank depth ablation + adaptive/always/oracle points.
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        for dataset, marker in zip(datasets, ("o", "s", "^"), strict=True):
+            study = extended["rerank_study"][dataset]
+            rows = study["depth_ablation_test"]
+            ax.plot([r["pairs_per_query"] for r in rows],
+                    [r["ndcg@10"] for r in rows], marker=marker,
+                    label=f"{dataset} always-rerank depth")
+            for policy, sym in (("rerank_adaptive_margin", "*"),
+                                ("rerank_oracle", "x")):
+                m = study["test_heldout"][policy]
+                ax.scatter(m["mean_pairs_per_query"], m["ndcg@10"],
+                           marker=sym, s=110,
+                           label=f"{dataset} {policy.replace('rerank_', '')}")
+        ax.set_xlabel("Mean reranked pairs per query")
+        ax.set_ylabel("nDCG@10 (held-out)")
+        ax.set_title("Cross-encoder reranking: quality vs pairs scored")
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=7)
+        fig.tight_layout()
+        path = out_dir / "rerank_depth.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        written.append(path)
+
+        # 10) Pareto frontier per dataset (pair weight 50 units/pair).
+        fig, axes = plt.subplots(1, 3, figsize=(11, 4.2), sharey=False)
+        for ax, dataset in zip(axes, datasets, strict=True):
+            frontier = extended["pareto"][dataset]["frontier_by_pair_weight"]["50"]
+            ax.plot([pt["cost"] for pt in frontier],
+                    [pt["ndcg@10"] for pt in frontier], marker="o")
+            for pt in frontier:
+                ax.annotate(pt["policy"].split(":")[-1],
+                            (pt["cost"], pt["ndcg@10"]), fontsize=6,
+                            xytext=(3, 3), textcoords="offset points")
+            ax.set_xlabel("Mean cost units/query (pair = 50 units)")
+            ax.set_title(dataset)
+            ax.grid(alpha=0.3)
+        axes[0].set_ylabel("nDCG@10 (held-out)")
+        fig.suptitle("Latency/cost Pareto frontier by dataset "
+                     "(oracle policies excluded)")
+        fig.tight_layout()
+        path = out_dir / "pareto_frontier.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        written.append(path)
+
     logger.info("wrote %d figures to %s", len(written), out_dir)
     return written

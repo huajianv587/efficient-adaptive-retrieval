@@ -49,7 +49,7 @@ def tokenize(text: str) -> list[str]:
     return [t for t in _tokenize_raw(text) if t not in STOPWORDS]
 
 BEIR_BASE = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets"
-DATASETS = ("scifact", "nfcorpus")
+DATASETS = ("scifact", "nfcorpus", "arguana")
 
 
 # ------------------------------------------------------------------ download

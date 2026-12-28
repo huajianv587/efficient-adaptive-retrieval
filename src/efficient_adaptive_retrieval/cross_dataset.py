@@ -99,7 +99,34 @@ DATASET_SPECS: dict[str, dict[str, str]] = {
                 "test_split": "test"},
     "nfcorpus": {"label": "BEIR NFCorpus", "tuning_split": "dev",
                  "test_split": "test"},
+    # ArguAna (1.2.0) ships only a test qrels file (1,406 queries), so the
+    # tuning/test split is a deterministic seeded half/half split of those
+    # queries -- disclosed everywhere the numbers are reported, and NOT the
+    # official BEIR test set. See split_qrels().
+    "arguana": {"label": "BEIR ArguAna", "tuning_split": "test-half-tune",
+                "test_split": "test-half-heldout"},
 }
+
+
+def split_qrels(dataset: str, data: Any, seed: int = 0,
+                ) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
+    """(tuning qrels, held-out qrels) for one dataset.
+
+    SciFact/NFCorpus use their official BEIR tuning/test qrels. ArguAna
+    has no official tuning split, so its 1,406 test queries are split
+    deterministically (seeded shuffle of sorted qids) into disjoint
+    tuning/held-out halves; hyperparameters never see the held-out half.
+    """
+    spec = DATASET_SPECS[dataset]
+    if dataset != "arguana":
+        return data.qrels[spec["tuning_split"]], data.qrels[spec["test_split"]]
+    qids = sorted(data.qrels["test"])
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(qids))
+    half = len(qids) // 2
+    tune = {qids[i]: data.qrels["test"][qids[i]] for i in order[:half]}
+    held = {qids[i]: data.qrels["test"][qids[i]] for i in order[half:]}
+    return tune, held
 
 # model key -> (label, licence, config factory or None for the LSA stage)
 MODEL_SPECS: dict[str, dict[str, Any]] = {
@@ -447,6 +474,11 @@ class ComboArtefacts:
     test_runs: dict[str, QueryRun] = field(default_factory=dict)
     test_qrels: dict[str, dict[str, int]] = field(default_factory=dict)
     corpus_size: int = 0
+    # Kept for Study 5 (reranking/ablations reuse the frozen runs).
+    tune_runs: dict[str, QueryRun] = field(default_factory=dict)
+    tune_qrels: dict[str, dict[str, int]] = field(default_factory=dict)
+    queries: dict[str, str] = field(default_factory=dict)
+    doc_text_by_id: dict[str, str] = field(default_factory=dict)
 
 
 def run_combo(dataset: str, model_key: str, config: ExperimentConfig,
@@ -457,8 +489,7 @@ def run_combo(dataset: str, model_key: str, config: ExperimentConfig,
     data_dir = Path(config.data_dir)
     data = load_beir(download_dataset(dataset, data_dir))
     n_docs = len(data.doc_ids)
-    tune_qrels = data.qrels[spec["tuning_split"]]
-    test_qrels = data.qrels[spec["test_split"]]
+    tune_qrels, test_qrels = split_qrels(dataset, data, seed=config.seed)
     tune_queries = {q: data.queries[q] for q in tune_qrels}
     test_queries = {q: data.queries[q] for q in test_qrels}
     logger.info("%s x %s: %d docs, tuning %d, test %d", dataset, model_key,
@@ -561,8 +592,13 @@ def run_combo(dataset: str, model_key: str, config: ExperimentConfig,
     result["error_analysis_test"] = error_analysis(test_runs, test_qrels, alpha)
 
     if profile and neural_config is not None and dense_index is not None:
+        # Cap profiling queries (ArguAna has 703 long queries and slow
+        # BM25 searches; SciFact/NFCorpus test splits are below their
+        # cap and unaffected). The profiled count is recorded either way.
+        cap = 200 if dataset == "arguana" else 350
+        profile_queries = dict(list(test_queries.items())[:cap])
         result["latency_profile_test_queries"] = profile_neural_combo(
-            bm25, dense_index, neural_config, test_queries, alpha, tau,
+            bm25, dense_index, neural_config, profile_queries, alpha, tau,
             config.top_k)
     elif profile:
         result["latency_profile_test_queries"] = {
@@ -573,10 +609,12 @@ def run_combo(dataset: str, model_key: str, config: ExperimentConfig,
                 [r.dense_ms for r in test_runs.values()]),
         }
 
-    artefacts = ComboArtefacts(dataset=dataset, model_key=model_key, alpha=alpha,
-                               tau=tau, calibrated=calibrated,
-                               test_runs=test_runs, test_qrels=test_qrels,
-                               corpus_size=n_docs)
+    artefacts = ComboArtefacts(
+        dataset=dataset, model_key=model_key, alpha=alpha, tau=tau,
+        calibrated=calibrated, test_runs=test_runs, test_qrels=test_qrels,
+        corpus_size=n_docs, tune_runs=tune_runs, tune_qrels=tune_qrels,
+        queries={**tune_queries, **test_queries},
+        doc_text_by_id=dict(zip(data.doc_ids, data.doc_texts, strict=True)))
     return result, artefacts
 
 

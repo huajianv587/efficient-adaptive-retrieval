@@ -27,3 +27,6 @@ doc_prefix = ""
 # The cross-dataset study (adaptive-retrieval cross) uses the pinned
 # MiniLM and bge-small-en-v1.5 presets from config.py regardless of this
 # section; this section configures the single-model neural study.
+# Study 5 (adaptive-retrieval extended) additionally uses the pinned
+# cross-encoder/ms-marco-MiniLM-L6-v2 reranker preset from config.py
+# (RerankerConfig: ONNX, max_seq_len 192, batch_size 128).

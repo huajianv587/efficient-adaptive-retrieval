@@ -1,10 +1,13 @@
 """Command-line interface: ``adaptive-retrieval <command>``.
 
-Commands: ``info``, ``synthetic``, ``beir`` (LSA stage), ``neural``
-(MiniLM stage), ``cross`` (SciFact + NFCorpus, LSA/MiniLM/bge stages,
-calibrated routing, latency profiling), ``figures``. The flat scripts
-(``evaluate.py``, ``evaluate_real.py``, ``evaluate_neural.py``,
-``evaluate_cross_dataset.py``) remain as equivalent entry points.
+Commands: ``info``, ``demo`` (offline built-in corpus), ``synthetic``,
+``beir`` (LSA stage), ``neural`` (MiniLM stage), ``cross`` (SciFact +
+NFCorpus, LSA/MiniLM/bge stages, calibrated routing, latency
+profiling), ``extended`` (Study 5: + ArguAna, cross-encoder reranking,
+ablations, Pareto), ``figures``. The flat scripts (``evaluate.py``,
+``evaluate_real.py``, ``evaluate_neural.py``,
+``evaluate_cross_dataset.py``, ``evaluate_extended.py``) remain as
+equivalent entry points.
 """
 
 from __future__ import annotations
@@ -55,13 +58,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_cross.add_argument("--data-dir", default=None)
     p_cross.add_argument("--results-dir", default=None)
     p_cross.add_argument("--datasets", nargs="+",
-                         choices=["scifact", "nfcorpus"], default=None)
+                         choices=["scifact", "nfcorpus", "arguana"], default=None)
     p_cross.add_argument("--models", nargs="+",
                          choices=["lsa-256", "minilm-l6-v2", "bge-small-en-v1.5"],
                          default=None)
     p_cross.add_argument("--lam", type=float, default=None)
     p_cross.add_argument("--no-profile", action="store_true",
                          help="skip single-query latency profiling")
+
+    p_demo = sub.add_parser(
+        "demo", help="offline demo on a built-in corpus (no downloads)")
+    p_demo.add_argument("--query", default=None,
+                        help="query text (default: three built-in queries)")
+    p_demo.add_argument("--tau", type=float, default=0.15,
+                        help="routing threshold on the BM25 margin")
+    p_demo.add_argument("--alpha", type=float, default=0.5,
+                        help="fusion weight on BM25 when escalating")
+
+    p_ext = sub.add_parser(
+        "extended", help="Study 5: SciFact+NFCorpus+ArguAna, cross-encoder "
+                         "reranking, ablations, Pareto analysis")
+    p_ext.add_argument("--data-dir", default=None)
+    p_ext.add_argument("--results-dir", default=None)
+    p_ext.add_argument("--lam", type=float, default=None)
+    p_ext.add_argument("--no-rerank", action="store_true",
+                       help="skip the cross-encoder reranking stage")
 
     p_fig = sub.add_parser("figures", help="render figures from results/*.json")
     p_fig.add_argument("--results-dir", default=None)
@@ -141,6 +162,39 @@ def main(argv: list[str] | None = None) -> int:
                         test["adaptive"]["ndcg@10"],
                         test["calibrated_router_platt"]["ndcg@10"],
                         test["oracle"]["ndcg@10"])
+        return 0
+
+    if args.command == "demo":
+        from efficient_adaptive_retrieval.demo import (
+            DEMO_QUERIES,
+            format_demo,
+            run_demo,
+        )
+
+        queries = [args.query] if args.query else list(DEMO_QUERIES)
+        for i, query in enumerate(queries):
+            if i:
+                print()
+            print(format_demo(run_demo(query, tau=args.tau,
+                                       alpha=args.alpha)))
+        return 0
+
+    if args.command == "extended":
+        config = _override(config, data_dir=args.data_dir,
+                           results_dir=args.results_dir, lam=args.lam)
+        from efficient_adaptive_retrieval.extended import (
+            run_extended_evaluation,
+        )
+
+        results = run_extended_evaluation(config, rerank=not args.no_rerank)
+        for dataset, study in results["rerank_study"].items():
+            test = study["test_heldout"]
+            logger.info("%s rerank test nDCG@10: union=%.4f always=%.4f "
+                        "adaptive=%.4f oracle=%.4f", dataset,
+                        test["union_no_rerank"]["ndcg@10"],
+                        test["rerank_always"]["ndcg@10"],
+                        test["rerank_adaptive_margin"]["ndcg@10"],
+                        test["rerank_oracle"]["ndcg@10"])
         return 0
 
     if args.command == "figures":
