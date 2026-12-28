@@ -1,8 +1,240 @@
-# Efficient Adaptive Retrieval — Budget-Aware Hybrid Search Prototype
+# Efficient Adaptive Retrieval — Budget-Aware Hybrid Search
 
-A pure-Python (standard library only) research prototype exploring **resource-constrained efficient and adaptive retrieval**: how much inverted-index work should a query spend, in what order should postings be traversed, when can search safely exit early, and when should the system abstain?
+When is it worth paying for a dense retrieval stage on top of BM25, and can a
+cheap per-query confidence signal decide that adaptively? This repository
+studies that question in two settings: a **real-data benchmark on BEIR
+SciFact** (primary, below) and a controlled **synthetic prototype** with
+exact cost certificates (secondary, further down). The headline real-data
+finding is negative in an informative way: with a TF-IDF/LSA dense stage,
+always-on blend fusion gains only +0.0027 nDCG@10 over BM25 (not significant,
+paired bootstrap p = 0.58), so a cost-aware router tuned on the tuning split
+rationally disables escalation at the stated cost penalty — while an oracle
+router shows at most +0.0135 nDCG@10 is available from per-query routing
+between these two rankers on this benchmark.
 
-## Honest Limits — Read Before Citing Anything Here
+## Real-Data Benchmark: BEIR SciFact
+
+### Data and licence
+
+- **Corpus/queries:** BEIR SciFact — 5,183 scientific abstracts, 1,109 claim
+  queries. Downloaded at run time from the official BEIR distribution
+  (`https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/scifact.zip`,
+  sha256 `536e14446a0ba56ed1398ab1055f39fe852686ecad24a6306c80c490fa8e0165`
+  in the recorded run); data is **not committed** to this repository
+  (`data/` is git-ignored).
+- **Out-of-scope source:** BEIR NFCorpus queries (nutrition/medical) searched
+  against the SciFact corpus as real cross-domain OOS queries
+  (`nfcorpus.zip`, sha256 `efe5be03f8c5b86a5870102d0599d227c8c6e2484328e68c6522560385671b0b`).
+- **Licence — read before reuse.** These datasets do not carry one clean
+  licence. The BEIR paper lists SciFact as CC BY-NC 2.0; upstream SciFact
+  (https://github.com/allenai/scifact) releases claims/annotations under
+  CC BY 4.0 and abstracts via Semantic Scholar S2ORC under ODC-By 1.0; the
+  Hugging Face BEIR card tags the copy CC BY-SA 4.0. NFCorpus is tagged
+  CC BY-SA 4.0 in BEIR/Hugging Face, while its original site states free use
+  for academic purposes. Because the statements conflict, this repository
+  redistributes no data, downloads from the upstream BEIR host, and should be
+  treated as research/non-commercial use unless you verify terms upstream.
+
+### Protocol (no test-set tuning)
+
+- SciFact has no BEIR dev split, so the **tuning split is the BEIR train
+  qrels (809 queries)** and the **held-out test split is the BEIR test qrels
+  (300 queries)**, evaluated once with frozen hyperparameters.
+- Tuned on the tuning split only: blend weight `alpha = 0.75`, routing
+  threshold `tau`, abstention threshold (the latter also uses NFCorpus dev
+  queries, 324, as OOS; abstention is then evaluated on NFCorpus test
+  queries, 323, and SciFact test coverage).
+- Design choices also made on the tuning split only and disclosed here:
+  stopword removal (~5x fewer postings, no nDCG loss), LSA dimension 256
+  (128 and 512 were worse on tuning-split blend nDCG), score-blend fusion
+  instead of equal-weight RRF (RRF is reported as a baseline below), and
+  seen-term fraction as the abstention score (tuning balanced accuracy 0.666
+  vs 0.622 for the BM25 evidence ratio).
+
+### Methods
+
+All implemented in [`beir_real.py`](beir_real.py); the only dependency is
+pinned numpy (`requirements.txt`). No neural embedding model, no external
+API, no learned router.
+
+- **BM25** over an inverted index built here (k1 = 1.2, b = 0.75, small
+  English stopword list, title + abstract text).
+- **Dense** = TF-IDF (sublinear tf, min_df = 2, 18,698 terms) + truncated
+  SVD to 256 dimensions (randomized SVD, fixed seed 0, 2 power iterations),
+  cosine similarity over the full corpus. This is LSA, not a transformer
+  embedding; its weakness relative to BM25 is part of the result.
+- **Hybrid blend fusion** = `alpha * (bm25 / top_bm25) + (1 - alpha) *
+  max(dense_cosine, 0)` over the BM25 top-100 candidate set.
+- **Hybrid RRF** = reciprocal-rank fusion (k = 60) of BM25 top-100 and dense
+  top-100, as a standard baseline.
+- **Adaptive routing** = BM25 first; escalate to blend fusion only when a
+  confidence feature is below a tuned threshold (primary feature: normalised
+  top-1 margin `(s1 - s2) / s1`). Threshold selected by maximising
+  `nDCG@10 - lambda * escalation_rate` with `lambda = 0.01` on the tuning
+  split; sensitivity to lambda is reported below.
+- **Oracle routing** = per query, whichever of BM25 / blend fusion has higher
+  nDCG@10 under the labels. An upper bound on routing between these rankers,
+  not a deployable system.
+- **Cost units** are deterministic operation counts: BM25 postings visited +
+  dense documents scored (5,183 per dense scan). They are not FLOPs and the
+  two terms are not equal-cost operations; latency is reported separately.
+  BM25 here is pure Python and dense scoring is numpy, so latency compares
+  these implementations, not the algorithms in the abstract.
+- **Abstention** score = fraction of distinct query terms present in the
+  corpus vocabulary; abstain below the tuned threshold.
+
+### Results (held-out SciFact test, 300 queries, frozen thresholds)
+
+Full machine-readable output: [`results/beir_scifact.json`](results/beir_scifact.json);
+generated tables: [`results/beir_scifact.md`](results/beir_scifact.md).
+
+| Policy | nDCG@10 | Recall@10 | Recall@100 | Success@1 | MRR@10 | Escalated | Mean cost units | Mean latency (ms) | p95 latency (ms) |
+|---|---|---|---|---|---|---|---|---|---|
+| bm25_only | 0.6666 | 0.7866 | 0.8826 | 0.5467 | 0.6355 | 0.0% | 2906.4 | 8.71 | 39.33 |
+| dense_lsa_only | 0.4767 | 0.6371 | 0.8893 | 0.3200 | 0.4345 | 0.0% | 5183.0 | 2.39 | 2.18 |
+| hybrid_rrf | 0.5770 | 0.7489 | 0.9217 | 0.4267 | 0.5335 | 0.0% | 8089.4 | 11.09 | 50.77 |
+| always_fusion_blend_a=0.75 | 0.6693 | 0.7981 | 0.8826 | 0.5367 | 0.6346 | 0.0% | 8089.4 | 11.09 | 50.77 |
+| adaptive_margin_tau=0.0002 | 0.6666 | 0.7866 | 0.8826 | 0.5467 | 0.6355 | 0.0% | 2906.4 | 8.71 | 39.33 |
+| oracle_routing_upper_bound | 0.6801 | 0.8048 | 0.8826 | 0.5567 | 0.6471 | 9.3% | 3390.1 | 8.85 | 39.33 |
+
+Reading the table honestly:
+
+1. **The tuned adaptive policy never escalates** (tau = 0.0002, the
+   never-escalate grid point). At `lambda = 0.01` — i.e. valuing a full
+   escalation of every query at 0.01 nDCG — no routing threshold on the
+   tuning split pays for itself, for any of the five routing features tried
+   (ablation below). It therefore matches BM25 quality at **64.1% lower cost
+   units than always-fusion** (2,906 vs 8,089) and 43.9% lower than
+   always-dense, giving up the fusion gain of +0.0027 nDCG@10.
+2. **That fusion gain is not statistically significant** (below), and the
+   **oracle ceiling is small**: perfect per-query routing between BM25 and
+   blend fusion would add +0.0135 nDCG@10 while escalating only 9.3% of
+   queries. The bottleneck is the dense stage's quality and its overlap with
+   BM25, not the routing signal alone.
+3. **Equal-weight RRF is a poor hybrid here** (0.5770): it promotes the much
+   weaker LSA ranking too aggressively, although it has the best Recall@100
+   (0.9217). Score blending with a BM25-heavy weight is the right hybrid form
+   when ranker quality is this asymmetric.
+4. **Sensitivity to lambda (tuning split):** lambda = 0–0.002 selects
+   tau = 0.544 (90% escalation, train nDCG@10 0.6735); lambda = 0.005 selects
+   tau = 0.083 (30% escalation, 0.6716); lambda >= 0.01 selects never
+   escalate (0.6698). Descriptively on test (not used for selection),
+   tau = 0.02 escalates 8.0% of queries for nDCG@10 0.6690 at 3,321 cost
+   units — near always-fusion quality (0.6693) at 59% lower cost — but this
+   operating point was not the one the tuning protocol selected, and is
+   reported only as a Pareto observation.
+
+### Statistical significance (paired bootstrap over test queries)
+
+10,000 resamples, seed 0. Policy nDCG@10 95% CIs: BM25 0.6666
+[0.6209, 0.7125]; dense 0.4767 [0.4306, 0.5227]; RRF 0.5770
+[0.5313, 0.6220]; blend fusion 0.6693 [0.6242, 0.7136]; adaptive = BM25;
+oracle 0.6801 [0.6351, 0.7247].
+
+| Comparison (nDCG@10) | Mean diff | 95% CI | p |
+|---|---|---|---|
+| fusion_minus_bm25 | +0.0027 | [-0.0070, +0.0121] | 0.5768 |
+| adaptive_minus_fusion | -0.0027 | [-0.0121, +0.0070] | 0.5768 |
+| dense_minus_bm25 | -0.1899 | [-0.2338, -0.1457] | 0.0000 |
+| rrf_minus_bm25 | -0.0896 | [-0.1238, -0.0566] | 0.0000 |
+| oracle_minus_bm25 | +0.0135 | [+0.0076, +0.0203] | 0.0000 |
+
+### Routing-feature ablation (threshold tuned on train, frozen for test)
+
+| Feature | Tuned tau | Train esc. | Test nDCG@10 | Test esc. | Test cost |
+|---|---|---|---|---|---|
+| margin | 0.0002 | 0.0% | 0.6666 | 0.0% | 2906.4 |
+| evidence | 0.2178 | 0.0% | 0.6666 | 0.0% | 2906.4 |
+| seen_fraction | 0.3333 | 0.0% | 0.6666 | 0.0% | 2906.4 |
+| neg_query_len | -24.0000 | 0.0% | 0.6666 | 0.3% | 2923.7 |
+| margin_x_evidence | 0.0001 | 0.0% | 0.6666 | 0.0% | 2906.4 |
+
+No single scalar confidence feature makes escalation pay at lambda = 0.01 on
+the tuning split. This is a statement about this dense stage and cost
+penalty, not about adaptive routing in general.
+
+### Error analysis (held-out test)
+
+BM25 failure categories (best relevant document position; mutually exclusive):
+
+| Category | Queries | Rate |
+|---|---|---|
+| success@1 | 164 | 54.7% |
+| relevant_top10_not_top1 | 79 | 26.3% |
+| relevant_top100_not_top10 | 24 | 8.0% |
+| no_relevant_top100 | 33 | 11.0% |
+
+Blend fusion vs BM25 per query: helps 28, hurts 16, neutral 256 of 300.
+None of the 33 candidate-generation failures (no relevant doc in BM25
+top-100) had a relevant doc in the dense top-10, so candidate-set expansion
+from this LSA stage would not rescue them; the fusion gains come from
+re-ranking within the BM25 candidate set. The largest recoverable slice is
+ranking, not recall: 26.3% of queries already have a relevant doc in the
+top-10 but not at rank 1.
+
+### Abstention (cross-domain OOS)
+
+Seen-term-fraction threshold 0.8182, tuned on SciFact train + NFCorpus dev
+(balanced accuracy 0.6663). Held-out: **in-scope coverage 0.9600** (SciFact
+test) and **OOS abstention 0.3622** (NFCorpus test). This is weak
+separation: median seen-term fraction is 1.0000 for both in-scope and OOS
+queries, because NFCorpus nutrition/medical vocabulary largely exists in
+scientific abstracts. Cross-domain OOS with overlapping vocabulary is much
+harder than the synthetic OOS below, and a vocabulary-presence score is not
+sufficient for it. Reported as measured; no stronger claim is made.
+
+### Limits of the real-data study
+
+- One benchmark (SciFact), one corpus size (5,183 docs), binary relevance,
+  ~1.1 relevant docs per query. Results need not transfer to larger corpora,
+  graded relevance, or neural dense retrievers, where the dense stage is
+  typically far stronger relative to BM25 and routing economics differ.
+- The dense stage is LSA, chosen because it is reproducible with pinned
+  numpy only and no model download. It is a weak dense baseline by modern
+  standards (nDCG@10 0.4767 vs BM25 0.6666).
+- Blend fusion re-ranks the BM25 top-100 only; dense-only candidates cannot
+  enter. RRF (which can) is reported for comparison.
+- Cost units mix posting visits and dense dot products as equal units;
+  latency is implementation-dependent (pure-Python BM25 vs numpy dense) and
+  machine-dependent. The recorded full run took 95.3 s wall clock including
+  indexing and 10,000-resample bootstraps.
+- The routing utility lambda is a stated preference, not a measured price;
+  the sensitivity analysis shows the selected policy flips with it.
+
+### Reproduce (one command)
+
+```bash
+pip install -r requirements.txt   # numpy==1.26.4 (pinned)
+python3 evaluate_real.py          # downloads BEIR data to data/ if absent,
+                                  # tunes on train, evaluates test once,
+                                  # writes results/beir_scifact.{json,md}
+python3 -m pytest tests/ -q       # 50 tests
+```
+
+Seeds are fixed (LSA randomized SVD seed 0; bootstrap seed 0). Deterministic
+quantities (metrics, cost units, thresholds) reproduce exactly; latencies
+vary by machine.
+
+### Layout (real-data part)
+
+- `beir_real.py` — BEIR download/loader, BM25 index, TF-IDF/LSA dense index,
+  blend/RRF fusion, adaptive + oracle routing, metrics, paired bootstrap,
+  error analysis, abstention threshold tuning.
+- `evaluate_real.py` — the protocol above as a single reproducible run.
+- `tests/test_beir_real.py` — loader, BM25/LSA, fusion, routing, oracle,
+  bootstrap determinism, error-analysis and ablation-mechanics tests.
+- `results/beir_scifact.json` / `results/beir_scifact.md` — recorded run.
+
+## Synthetic Prototype (Secondary)
+
+The original controlled study: a pure-Python (standard library only)
+prototype of impact-ordered postings, resumable two-stage traversal, exact
+MaxScore/WAND-style upper-bound certificates, and evidence-based abstention
+on a generated corpus where cost and certificates can be verified exactly.
+Its numbers describe that synthetic setting only; the real-data section
+above is the evidence about real text.
+
+### Synthetic-prototype limits
 
 - **Synthetic data only.** The corpus (320 documents across 8 topics) and queries are generated deterministically from hand-written vocabularies with shared ambiguous terms and cross-topic noise. Nothing here is measured on real text or real users.
 - **Not reinforcement learning, not generative modelling, no learned policy.** There is no neural network, no reward, no gradient training, and no learned routing model. All adaptive policies are deterministic rules with scalar thresholds `(abstain_evidence, early_exit_confidence)` tuned by grid search on the **dev split only** and frozen before evaluating held-out and multi-seed splits.
@@ -109,13 +341,12 @@ Full machine-readable output: [`results/results.json`](results/results.json). Fu
 ## Run
 
 ```bash
-python3 evaluate.py          # regenerates results/ and prints all tables
-python3 -m pytest tests/ -q  # 33 unit and property tests
+python3 evaluate.py          # regenerates synthetic results/ tables
 ```
 
 ## Layout
 
 - `adaptive_retrieval.py` — synthetic benchmark generator (with disjoint dev/held-out splits and two OOS difficulty tiers), impact-ordered inverted index, sparse hashing-vector fusion, resumable incremental traversal, exact upper-bound certificates, and confidence-adaptive policy.
 - `evaluate.py` — dev-only threshold tuning, separate dev vs. held-out evaluation, Pareto flagging, evidence distribution diagnostics, and 5-seed robustness check.
-- `tests/test_adaptive_retrieval.py` — 33 tests (validation, split zero-overlap, `oos_mixed` non-triviality, impact ordering bias fix, sparse-vs-dense cosine equivalence, incremental Stage-2 equivalence, zero-false-positive bound certificates, abstention, exhaustion guard, evaluation helpers).
+- `tests/test_adaptive_retrieval.py` — synthetic-prototype tests (validation, split zero-overlap, `oos_mixed` non-triviality, impact ordering bias fix, sparse-vs-dense cosine equivalence, incremental Stage-2 equivalence, zero-false-positive bound certificates, abstention, exhaustion guard, evaluation helpers).
 - `results/` — generated Markdown summary (`results/results.md`) and JSON payload (`results/results.json`).
