@@ -5,8 +5,11 @@
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,figures]"
-.venv/bin/pip install -e ".[neural-onnx]"   # only for the MiniLM run
+.venv/bin/pip install -e ".[neural-onnx]"   # MiniLM/bge runs (ONNX, no PyTorch)
 ```
+
+Or use Docker: `docker build -t efficient-adaptive-retrieval .` then
+`docker run --rm efficient-adaptive-retrieval` (runs the offline tests).
 
 Or `make install install-neural-onnx`.
 
@@ -19,8 +22,11 @@ make test    # pytest; no network or model download required
 
 ## Evaluation protocol (please preserve it)
 
-- Hyperparameters are tuned on the tuning split only (SciFact train qrels;
-  synthetic dev split) and frozen before the held-out split is evaluated.
+- Hyperparameters are tuned on the tuning split only (SciFact train qrels,
+  NFCorpus dev qrels; synthetic dev split) and frozen before the held-out
+  split is evaluated. Calibrators and conformal quantiles are fitted on
+  out-of-fold tuning predictions, never on held-out labels. Transfer
+  settings are applied unchanged across datasets.
 - Report negative and non-significant results as measured; do not tune on
   the test split to make a policy look better.
 - Numbers in the README must come from a recorded run in `results/`

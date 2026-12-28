@@ -4,7 +4,7 @@ PYTHON ?= .venv/bin/python
 PIP ?= .venv/bin/pip
 
 .PHONY: help venv install install-neural install-neural-onnx test lint \
-        synthetic beir neural figures all clean
+        synthetic beir neural cross figures docker all clean
 
 help:
 	@echo "make venv              create .venv"
@@ -16,6 +16,8 @@ help:
 	@echo "make synthetic         synthetic prototype evaluation"
 	@echo "make beir              BEIR SciFact, LSA dense stage"
 	@echo "make neural            BEIR SciFact, MiniLM dense stage"
+	@echo "make cross             SciFact+NFCorpus, LSA/MiniLM/bge, calibrated routing, profiling"
+	@echo "make docker            build the Docker image (default CMD runs tests)"
 	@echo "make figures           render figures from results/*.json"
 	@echo "make all               synthetic + beir + neural + figures + test"
 
@@ -35,7 +37,7 @@ test:
 	$(PYTHON) -m pytest
 
 lint:
-	$(PYTHON) -m ruff check src tests evaluate_neural.py
+	$(PYTHON) -m ruff check src tests evaluate_neural.py evaluate_cross_dataset.py
 
 synthetic:
 	$(PYTHON) evaluate.py
@@ -46,10 +48,16 @@ beir:
 neural:
 	$(PYTHON) evaluate_neural.py
 
+cross:
+	$(PYTHON) evaluate_cross_dataset.py
+
+docker:
+	docker build -t efficient-adaptive-retrieval .
+
 figures:
 	$(PYTHON) -m efficient_adaptive_retrieval figures
 
-all: synthetic beir neural figures test
+all: synthetic beir neural cross figures test
 
 clean:
 	rm -rf .pytest_cache build dist *.egg-info src/*.egg-info

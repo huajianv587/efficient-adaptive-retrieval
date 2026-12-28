@@ -4,13 +4,16 @@
 
 When is it worth paying for a dense retrieval stage on top of BM25, and can a
 cheap per-query confidence signal decide that adaptively? This repository
-studies that question on a **real-data benchmark (BEIR SciFact)** with two
-dense stages of very different strength — TF-IDF/LSA and
-`sentence-transformers/all-MiniLM-L6-v2` — plus a controlled **synthetic
-prototype** with exact cost certificates. Hyperparameters are tuned on the
-SciFact train qrels (809 queries) and frozen before the held-out test qrels
-(300 queries) are evaluated; every number below comes from a recorded run in
-[`results/`](results/).
+studies that question on **real-data benchmarks (BEIR SciFact and
+NFCorpus)** with three dense stages of very different strength — TF-IDF/LSA,
+`sentence-transformers/all-MiniLM-L6-v2` and `BAAI/bge-small-en-v1.5` —
+plus a controlled **synthetic prototype** with exact cost certificates.
+Hyperparameters are tuned on each dataset's tuning split (SciFact train
+809 queries; NFCorpus dev 324) and frozen before the held-out test qrels
+(300 / 323 queries) are evaluated; every number below comes from a recorded
+run in [`results/`](results/). Version 1.1.0 adds the second dataset, the
+stronger bge model, calibration/uncertainty-aware routing, cross-dataset
+transfer, single-query latency profiling, and a Dockerfile.
 
 The answer depends on dense-stage quality, and both regimes are measured
 here. With the weak LSA stage, always-on blend fusion gains only +0.0027
@@ -24,7 +27,12 @@ an oracle router bounds per-query routing at 0.7309 while escalating only
 20.7% of queries. The gap between the tuned router and the oracle is the
 open problem this benchmark exposes: a single BM25-confidence threshold
 captures almost none of the available routing headroom once fusion is
-genuinely better than BM25.
+genuinely better than BM25. Study 4 (1.1.0) replicates the pattern on
+NFCorpus and with bge-small (SciFact union fusion 0.7251, calibrated
+router 0.7289 at 72.0% escalation, oracle 0.7726 at 25.3%; NFCorpus union
+0.3596 vs BM25 0.3091): a calibrated learned router captures a little of
+the headroom on SciFact, none reliably on NFCorpus, and tuned routing
+settings do not transfer reliably across datasets.
 
 ## Contents
 
@@ -34,6 +42,7 @@ genuinely better than BM25.
 - [Headline Results (BEIR SciFact test, 300 queries, frozen thresholds)](#headline-results-beir-scifact-test-300-queries-frozen-thresholds)
 - [Real-Data Benchmark: BEIR SciFact](#real-data-benchmark-beir-scifact) — weak LSA dense stage
 - [Neural Dense Baseline: all-MiniLM-L6-v2 on BEIR SciFact](#neural-dense-baseline-all-minilm-l6-v2-on-beir-scifact) — strong neural dense stage
+- [Cross-Dataset Generalisation, Calibrated Routing and Latency (1.1.0)](#cross-dataset-generalisation-calibrated-routing-and-latency-110) — NFCorpus, bge-small-en-v1.5, calibration/uncertainty, transfer, profiling, Docker
 - [Synthetic Prototype (Secondary)](#synthetic-prototype-secondary)
   - [What This Prototype Implements](#what-this-prototype-implements)
   - [Evaluation Protocol](#evaluation-protocol)
@@ -55,13 +64,14 @@ actually gains over BM25, how much of that gain a simple routing signal can
 capture, and what the dense stage costs relative to the gain.
 
 This repository measures those quantities directly, under a strict
-tune-on-train / test-once protocol, in three complementary studies:
+tune-on-train / test-once protocol, in four complementary studies:
 
 | Study | Data | Dense stage | What it isolates |
 |---|---|---|---|
 | 1. Real-data benchmark | BEIR SciFact (5,183 abstracts; 809 tuning / 300 test queries) | TF-IDF/LSA-256 (weak, numpy only) | Routing economics when fusion barely helps: the tuned router rationally switches escalation off |
 | 2. Neural dense baseline | BEIR SciFact, identical protocol | `all-MiniLM-L6-v2` (384-dim, exact cosine) | Routing economics when fusion genuinely helps: the tuned router escalates almost everything, and the oracle shows the headroom a better router could capture |
 | 3. Synthetic prototype | Generated corpus (320 documents, 8 topics) | Hashing vectors (standard library only) | Exact, verifiable mechanics: impact-ordered postings, resumable two-stage traversal, MaxScore/WAND-style upper-bound certificates, evidence-based abstention |
+| 4. Cross-dataset generalisation (1.1.0) | BEIR SciFact + NFCorpus (3,633 docs; dev 324 tuning / test 323 held-out) | LSA-256, MiniLM-L6-v2, bge-small-en-v1.5 | Whether conclusions travel: stronger dense model, calibrated/uncertainty-aware routing, cross-dataset transfer of tuned settings, single-query latency profiling |
 
 Design principles applied throughout:
 
@@ -108,7 +118,18 @@ Key findings, stated compactly (full tables and caveats below):
    (in-scope coverage 0.9600, out-of-scope abstention 0.3622), much weaker
    than on the synthetic out-of-scope queries — reported as measured, with
    no stronger claim.
-5. In the synthetic prototype, impact-ordered postings are the largest win
+5. Cross-dataset (1.1.0): bge-small dense-only beats BM25 on both datasets
+   (SciFact 0.7005, NFCorpus 0.3461 vs BM25 0.6666 / 0.3091) and tuned
+   fusion weight shifts to 95% dense; margin routing still escalates
+   ~90% of queries with neural stages on both datasets. The calibrated
+   router (Platt, out-of-fold fitted) reaches 0.7289 on SciFact × bge at
+   72.0% escalation (not significant vs always-on) but degenerates to
+   100% escalation on NFCorpus neural stages; held-out ECE is
+   0.012–0.087 and conformal 90% gain intervals cover 0.88–0.92 at
+   widths up to 0.89 nDCG. Query encoding dominates single-query latency
+   (SciFact mean 32 ms MiniLM / 94 ms bge vs BM25 ~7–8 ms, dense scan
+   ~2–3 ms, this contended machine).
+6. In the synthetic prototype, impact-ordered postings are the largest win
    (5-seed held-out Top-1 0.965 ± 0.013 vs 0.887 ± 0.025 for `doc_id` order
    at a 60-posting budget), and exact upper-bound certificates trim
    escalations at identical accuracy with zero false positives in tests.
@@ -125,17 +146,17 @@ place of the dense scan.
 ```mermaid
 flowchart TD
     subgraph offline["Offline: tuning and evaluation (no test-set tuning)"]
-        TUNE["Tuning split<br/>SciFact train qrels, 809 queries<br/>(synthetic: dev split)"]
-        TUNE -->|"grid-search alpha and tau<br/>maximise nDCG@10 - lambda x escalation rate"| PARAMS["Frozen parameters<br/>alpha, tau, abstention threshold"]
-        PARAMS --> EVAL["Held-out evaluation, once<br/>SciFact test qrels, 300 queries"]
+        TUNE["Tuning split<br/>SciFact train 809 / NFCorpus dev 324 queries<br/>(synthetic: dev split)"]
+        TUNE -->|"grid-search alpha and tau<br/>maximise nDCG@10 - lambda x escalation rate"| PARAMS["Frozen parameters<br/>alpha, tau, abstention threshold<br/>calibrated router (Platt/isotonic, OOF-fitted)"]
+        PARAMS --> EVAL["Held-out evaluation, once<br/>SciFact test 300 / NFCorpus test 323 queries<br/>+ transfer: source settings on other dataset"]
         EVAL --> OUT["results/*.json + generated *.md<br/>figures rendered from JSON"]
     end
 
     subgraph online["Online: per-query adaptive retrieval"]
         Q["Query"] --> BM25["Stage 1: BM25<br/>inverted index, k1=1.2, b=0.75<br/>cost = postings visited"]
-        BM25 --> CONF{"Confidence signal<br/>normalised top-1 margin<br/>(s1 - s2) / s1 vs tau"}
+        BM25 --> CONF{"Routing decision<br/>margin (s1-s2)/s1 vs tau, or calibrated<br/>P(fusion helps) vs tuned threshold"}
         CONF -->|"margin at least tau:<br/>BM25 is confident"| R1["Return BM25 ranking"]
-        CONF -->|"margin below tau: escalate"| DENSE["Stage 2: dense scan, exact cosine<br/>LSA-256 or MiniLM-L6-v2 (384-dim)<br/>cost = documents scored"]
+        CONF -->|"margin below tau: escalate"| DENSE["Stage 2: dense scan, exact cosine<br/>LSA-256, MiniLM-L6-v2 or bge-small (384-dim)<br/>cost = documents scored"]
         DENSE --> FUSE["Fusion<br/>score blend (alpha) or RRF (k=60)<br/>BM25-candidate or union-candidate"]
         FUSE --> R2["Return fused ranking"]
         BM25 -.->|"seen-term fraction<br/>below threshold"| ABSTAIN["Abstain<br/>(out-of-scope)"]
@@ -150,23 +171,27 @@ Components and where they live:
 | Component | Location | Role |
 |---|---|---|
 | BM25 index, TF-IDF/LSA index, blend/RRF fusion, routing, oracle, bootstrap, error analysis, abstention | [`beir_real.py`](beir_real.py) | Real-data benchmark core (pinned numpy only) |
-| MiniLM encoders (ONNX or sentence-transformers), exact dense index, union fusion | [`src/efficient_adaptive_retrieval/dense.py`](src/efficient_adaptive_retrieval/dense.py) | Neural dense stage |
+| MiniLM/bge encoders (ONNX or sentence-transformers, mean/CLS pooling, instruction prefixes), exact dense index, union fusion | [`src/efficient_adaptive_retrieval/dense.py`](src/efficient_adaptive_retrieval/dense.py) | Neural dense stage |
 | Neural evaluation protocol (tuning, CV, significance, reporting) | [`src/efficient_adaptive_retrieval/neural_eval.py`](src/efficient_adaptive_retrieval/neural_eval.py) | Study 2 runner |
+| Cross-dataset runner, transfer, embedding cache | [`src/efficient_adaptive_retrieval/cross_dataset.py`](src/efficient_adaptive_retrieval/cross_dataset.py) | Study 4 runner (SciFact + NFCorpus) |
+| Logistic/gain routers, Platt/isotonic calibration, ECE/Brier/AUROC, conformal intervals | [`src/efficient_adaptive_retrieval/calibration.py`](src/efficient_adaptive_retrieval/calibration.py) | Calibration/uncertainty for routing |
+| Single-query latency profiling, machine context, index memory | [`src/efficient_adaptive_retrieval/profiling.py`](src/efficient_adaptive_retrieval/profiling.py) | Latency/resource profiling |
 | Typed configuration, logging, statistics (K-fold CV, Holm, effect sizes), figures, CLI | [`src/efficient_adaptive_retrieval/`](src/efficient_adaptive_retrieval/) | Installable package (`adaptive-retrieval` command) |
 | Synthetic corpus, impact-ordered index, resumable traversal, bound certificates, abstention | [`adaptive_retrieval.py`](adaptive_retrieval.py) | Study 3 prototype (standard library only) |
-| Single-command runners | [`evaluate.py`](evaluate.py), [`evaluate_real.py`](evaluate_real.py), [`evaluate_neural.py`](evaluate_neural.py) | Reproduce each study |
+| Single-command runners | [`evaluate.py`](evaluate.py), [`evaluate_real.py`](evaluate_real.py), [`evaluate_neural.py`](evaluate_neural.py), [`evaluate_cross_dataset.py`](evaluate_cross_dataset.py) | Reproduce each study |
 | Recorded results and figures | [`results/`](results/) | JSON + generated Markdown + PNG figures |
-| Tests (90, no network or model download) | [`tests/`](tests/) | Mechanics, determinism and protocol checks |
+| Tests (111, no network or model download) | [`tests/`](tests/) | Mechanics, determinism and protocol checks |
 
 Repository layout:
 
 ```text
 efficient-adaptive-retrieval/
 ├── README.md                  # this file (English + full Chinese translation)
-├── CHANGELOG.md               # version history (current: 0.3.0)
+├── CHANGELOG.md               # version history (current: 1.1.0)
+├── Dockerfile                 # reproducible image; default CMD runs offline tests
 ├── CONTRIBUTING.md            # setup, checks, evaluation-protocol rules
 ├── LICENSE                    # MIT
-├── Makefile                   # test / synthetic / beir / neural / figures
+├── Makefile                   # test / synthetic / beir / neural / cross / figures / docker
 ├── pyproject.toml             # package metadata, extras, CLI entry point
 ├── requirements.txt           # pinned numpy for the recorded runs
 ├── config.example.toml        # experiment configuration (defaults = recorded runs)
@@ -175,15 +200,19 @@ efficient-adaptive-retrieval/
 ├── evaluate.py                # synthetic evaluation runner
 ├── evaluate_real.py           # BEIR SciFact + LSA runner
 ├── evaluate_neural.py         # BEIR SciFact + MiniLM runner (Study 2)
+├── evaluate_cross_dataset.py  # SciFact+NFCorpus, calibrated routing (Study 4)
 ├── src/efficient_adaptive_retrieval/
-│   ├── cli.py                 # adaptive-retrieval {info,synthetic,beir,neural,figures}
+│   ├── cli.py                 # adaptive-retrieval {info,synthetic,beir,neural,cross,figures}
 │   ├── config.py              # typed experiment/neural configuration
-│   ├── dense.py               # MiniLM encoders, exact index, union fusion
+│   ├── dense.py               # MiniLM/bge encoders, exact index, union fusion
+│   ├── cross_dataset.py       # Study 4: NFCorpus, transfer, embedding cache
+│   ├── calibration.py         # calibrated routing, conformal uncertainty
+│   ├── profiling.py           # single-query latency profiling
 │   ├── neural_eval.py         # neural-study protocol and reporting
 │   ├── stats.py               # K-fold CV, Holm adjustment, effect sizes
 │   ├── figures.py             # render results/figures/*.png from result JSONs
 │   └── logging_utils.py       # structured logging
-├── tests/                     # 90 tests, offline
+├── tests/                     # 111 tests, offline
 ├── results/                   # recorded JSON + Markdown tables + figures/
 └── data/                      # downloaded at run time, git-ignored, never committed
 ```
@@ -193,21 +222,34 @@ efficient-adaptive-retrieval/
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,figures]"        # package, tests, figures
-.venv/bin/pip install -e ".[neural-onnx]"        # MiniLM via ONNX (no PyTorch)
+.venv/bin/pip install -e ".[neural-onnx]"        # MiniLM/bge via ONNX (no PyTorch)
 # or: .venv/bin/pip install -e ".[neural]"       # MiniLM via sentence-transformers
 
-make test          # 90 tests, no network or model download
+make test          # 111 tests, no network or model download
 make beir          # BEIR SciFact, LSA dense stage   -> results/beir_scifact.*
 make neural        # BEIR SciFact, MiniLM dense stage -> results/beir_scifact_neural.*
+make cross         # SciFact+NFCorpus, LSA/MiniLM/bge, calibrated routing, profiling
+                   #   -> results/beir_cross_dataset.* (embeddings cached in data/)
 make synthetic     # synthetic prototype             -> results/results.*
 make figures       # render results/figures/*.png from the result JSONs
 ```
 
-Equivalently, the installed CLI is `adaptive-retrieval {info,synthetic,beir,neural,figures}`
+Equivalently, the installed CLI is
+`adaptive-retrieval {info,synthetic,beir,neural,cross,figures}`
 (with `--config config.toml`, see [`config.example.toml`](config.example.toml)),
-and the flat scripts `evaluate.py` / `evaluate_real.py` / `evaluate_neural.py`
-remain runnable directly. BEIR data and model weights are downloaded at run
-time into the git-ignored `data/` directory and are never committed.
+and the flat scripts `evaluate.py` / `evaluate_real.py` /
+`evaluate_neural.py` / `evaluate_cross_dataset.py` remain runnable directly.
+BEIR data and model weights are downloaded at run time into the git-ignored
+`data/` directory and are never committed.
+
+Docker (no local Python setup; the default command runs the offline tests):
+
+```bash
+docker build -t efficient-adaptive-retrieval .
+docker run --rm efficient-adaptive-retrieval                 # 111 offline tests
+docker run --rm -v "$PWD/results:/app/results" \
+    efficient-adaptive-retrieval adaptive-retrieval cross   # Study 4 (downloads data/models)
+```
 
 ## Headline Results (BEIR SciFact test, 300 queries, frozen thresholds)
 
@@ -223,6 +265,11 @@ time into the git-ignored `data/` directory and are never committed.
 | Union blend fusion (alpha=0.30) | MiniLM-L6-v2 | 0.7100 | 0.8189 | 0.9383 | 100.0% | 8089.4 |
 | Adaptive routing | MiniLM-L6-v2 | 0.7121 | 0.8222 | 0.9417 | 90.7% | 7605.6 |
 | Oracle routing (upper bound) | MiniLM-L6-v2 | 0.7309 | 0.8389 | 0.8950 | 20.7% | 3977.5 |
+| Dense only | bge-small-en-v1.5 | 0.7005 | 0.8279 | 0.9500 | 100.0% | 5183.0 |
+| Union blend fusion (alpha=0.05) | bge-small-en-v1.5 | 0.7251 | 0.8512 | 0.9500 | 100.0% | 8089.4 |
+| Adaptive routing | bge-small-en-v1.5 | 0.7272 | 0.8546 | 0.9500 | 90.7% | 7605.6 |
+| Calibrated router (Platt) | bge-small-en-v1.5 | 0.7289 | 0.8512 | 0.9533 | 72.0% | 6638.1 |
+| Oracle routing (upper bound) | bge-small-en-v1.5 | 0.7726 | 0.8779 | 0.9117 | 25.3% | 4219.4 |
 
 Cost units are deterministic operation counts (BM25 postings visited + dense
 documents scored), defined in the Methods section; they are not FLOPs and
@@ -438,7 +485,7 @@ pip install -r requirements.txt   # numpy==1.26.4 (pinned)
 python3 evaluate_real.py          # downloads BEIR data to data/ if absent,
                                   # tunes on train, evaluates test once,
                                   # writes results/beir_scifact.{json,md}
-python3 -m pytest tests/ -q       # 90 tests (incl. package/CLI/neural mechanics)
+python3 -m pytest tests/ -q       # 111 tests (incl. package/CLI/neural/calibration mechanics)
 ```
 
 Seeds are fixed (LSA randomized SVD seed 0; bootstrap seed 0). Deterministic
@@ -578,11 +625,277 @@ cost to both stages.
 - Exact search is used throughout; at larger corpus sizes the dense cost
   model (one unit per document scored) would need an ANN recall/latency
   trade-off that is not measured here.
-- The router is a single scalar threshold on BM25 confidence. The
-  oracle gap shows headroom exists; whether a learned router can capture
-  it without overfitting 809 tuning queries is not tested here.
+- The router in this study is a single scalar threshold on BM25
+  confidence. Study 4 below tests a learned, calibrated router on both
+  datasets; it captures only a little of the oracle headroom, and not
+  reliably.
 - Abstracts are truncated at 256 tokens for the dense stage while BM25
   sees full text; this asymmetry is part of the measured system.
+
+## Cross-Dataset Generalisation, Calibrated Routing and Latency (1.1.0)
+
+Studies 1–2 tuned and tested on SciFact only, with one neural model and a
+single-threshold router. Study 4 (added in 1.1.0) asks whether those
+conclusions travel. Full machine-readable output:
+[`results/beir_cross_dataset.json`](results/beir_cross_dataset.json);
+generated tables: [`results/beir_cross_dataset.md`](results/beir_cross_dataset.md).
+Reproduce with `make cross` / `adaptive-retrieval cross` /
+`python3 evaluate_cross_dataset.py`.
+
+### Design
+
+- **Second dataset.** BEIR NFCorpus — 3,633 nutrition/medical documents,
+  graded relevance (grades 1–2 in dev/test qrels; nDCG uses gain
+  `2^rel - 1`, the same implementation as SciFact, where relevance is
+  binary so the gain convention does not matter). Tuning split is the
+  BEIR **dev** qrels (324 queries); held-out test is the BEIR **test**
+  qrels (323 queries), evaluated once with frozen settings — the same
+  protocol as SciFact (train 809 → test 300). NFCorpus is much denser
+  than SciFact: ~38 judged relevant documents per test query vs ~1.1, so
+  Recall@10 is structurally low (~0.15) and not comparable across datasets.
+  Dataset licence notes are in the real-data section above; no data is
+  redistributed.
+- **Three dense stages on both datasets**, union-candidate blend fusion
+  throughout (alpha grid 0.00–1.00 by 0.05, tuned per combination on the
+  tuning split): TF-IDF/LSA-256, `all-MiniLM-L6-v2`, and the stronger
+  **`BAAI/bge-small-en-v1.5`** (MIT licence, 384-dim, pinned revision
+  `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, ONNX export from the model
+  repository, **CLS pooling** per its published `1_Pooling/config.json`,
+  and the model-card query instruction prefix
+  `"Represent this sentence for searching relevant passages: "` applied to
+  queries only). Both neural models use the same 256-token truncation
+  budget as the recorded MiniLM run (bge accepts 512; the cap is a
+  comparability choice, disclosed here). Exact cosine search throughout.
+  Embeddings are cached under `data/embedding-cache/` (git-ignored) with
+  model revision/pooling/prefix/encoding-time metadata, so reruns do not
+  re-encode; the cache is validated against the requested document/query
+  id lists before reuse.
+- **Calibrated routing.** A logistic-regression router (numpy, L2-regularised,
+  deterministic) predicts `P(union fusion nDCG@10 > BM25 nDCG@10)` from six
+  features available *before* the dense stage runs: BM25 margin, evidence,
+  seen-term fraction, log query length, log top BM25 score, log postings
+  visited. Platt and isotonic calibrators, the probability threshold
+  (chosen by the same utility `nDCG@10 - lambda * escalation_rate`,
+  lambda = 0.01), and split-conformal residual quantiles are all fitted on
+  **5-fold out-of-fold predictions inside the tuning split**; the router is
+  then refit on the full tuning split and the frozen pipeline evaluated
+  once on the held-out split. A ridge regressor predicting the signed
+  nDCG gain supports expected-utility routing (escalate iff predicted gain
+  exceeds lambda) and conformal gain intervals. Implementation:
+  [`calibration.py`](src/efficient_adaptive_retrieval/calibration.py).
+- **Transfer.** Each dataset's tuned alpha, tau and calibrated router are
+  applied **unchanged** to the other dataset's test split (same dense
+  stage), and compared with natively tuned settings.
+- **Latency profiling.** Single-query (batch = 1) per-stage and end-to-end
+  latencies on the held-out test queries (warm-up discarded), plus
+  batch-amortised encoding throughput reported separately, index build
+  times and index memory, with machine context. Implementation:
+  [`profiling.py`](src/efficient_adaptive_retrieval/profiling.py).
+
+### Results: SciFact (held-out test, 300 queries)
+
+| Policy | Dense stage | nDCG@10 | Recall@10 | Recall@100 | MRR@10 | Escalated | Mean cost units |
+|---|---|---|---|---|---|---|---|
+| BM25 only | — | 0.6666 | 0.7866 | 0.8826 | 0.6355 | 0.0% | 2906.4 |
+| Dense only | LSA-256 | 0.4767 | 0.6371 | 0.8893 | 0.4345 | 100.0% | 5183.0 |
+| Union fusion (alpha=0.75) | LSA-256 | 0.6693 | 0.7981 | 0.8826 | 0.6346 | 100.0% | 8089.4 |
+| Adaptive (margin) | LSA-256 | 0.6666 | 0.7866 | 0.8826 | 0.6355 | 0.0% | 2906.4 |
+| Calibrated router (Platt) | LSA-256 | 0.6679 | 0.7866 | 0.8826 | 0.6373 | 5.3% | 3182.8 |
+| Gain router (lambda) | LSA-256 | 0.6685 | 0.7866 | 0.8826 | 0.6379 | 24.3% | 4167.6 |
+| Oracle (upper bound) | LSA-256 | 0.6801 | 0.8048 | 0.8826 | 0.6471 | 9.3% | 3390.1 |
+| Dense only | MiniLM-L6-v2 | 0.6451 | 0.7833 | 0.9250 | 0.6047 | 100.0% | 5183.0 |
+| Union fusion (alpha=0.30) | MiniLM-L6-v2 | 0.7100 | 0.8189 | 0.9383 | 0.6793 | 100.0% | 8089.4 |
+| Adaptive (margin) | MiniLM-L6-v2 | 0.7121 | 0.8222 | 0.9417 | 0.6810 | 90.7% | 7605.6 |
+| Calibrated router (Platt) | MiniLM-L6-v2 | 0.7121 | 0.8222 | 0.9417 | 0.6810 | 85.7% | 7346.5 |
+| Gain router (lambda) | MiniLM-L6-v2 | 0.7116 | 0.8222 | 0.9450 | 0.6809 | 79.3% | 7018.2 |
+| Oracle (upper bound) | MiniLM-L6-v2 | 0.7309 | 0.8389 | 0.8950 | 0.7004 | 20.7% | 3977.5 |
+| Dense only | bge-small-en-v1.5 | 0.7005 | 0.8279 | 0.9500 | 0.6669 | 100.0% | 5183.0 |
+| Union fusion (alpha=0.05) | bge-small-en-v1.5 | 0.7251 | 0.8512 | 0.9500 | 0.6920 | 100.0% | 8089.4 |
+| Adaptive (margin) | bge-small-en-v1.5 | 0.7272 | 0.8546 | 0.9500 | 0.6937 | 90.7% | 7605.6 |
+| Calibrated router (Platt) | bge-small-en-v1.5 | 0.7289 | 0.8512 | 0.9533 | 0.6972 | 72.0% | 6638.1 |
+| Gain router (lambda) | bge-small-en-v1.5 | 0.7293 | 0.8546 | 0.9533 | 0.6964 | 83.0% | 7208.3 |
+| Oracle (upper bound) | bge-small-en-v1.5 | 0.7726 | 0.8779 | 0.9117 | 0.7456 | 25.3% | 4219.4 |
+
+### Results: NFCorpus (held-out test, 323 queries)
+
+| Policy | Dense stage | nDCG@10 | Recall@10 | Recall@100 | MRR@10 | Escalated | Mean cost units |
+|---|---|---|---|---|---|---|---|
+| BM25 only | — | 0.3091 | 0.1518 | 0.2328 | 0.5141 | 0.0% | 521.4 |
+| Dense only | LSA-256 | 0.2865 | 0.1439 | 0.2864 | 0.4479 | 100.0% | 3633.0 |
+| Union fusion (alpha=0.65) | LSA-256 | 0.3320 | 0.1699 | 0.2856 | 0.5284 | 100.0% | 4154.4 |
+| Adaptive (margin) | LSA-256 | 0.3275 | 0.1661 | 0.2779 | 0.5272 | 90.1% | 3794.5 |
+| Calibrated router (Platt) | LSA-256 | 0.3251 | 0.1662 | 0.2817 | 0.5242 | 56.7% | 2579.7 |
+| Gain router (lambda) | LSA-256 | 0.3220 | 0.1630 | 0.2829 | 0.5232 | 51.7% | 2399.8 |
+| Oracle (upper bound) | LSA-256 | 0.3386 | 0.1724 | 0.2666 | 0.5407 | 30.7% | 1634.9 |
+| Dense only | MiniLM-L6-v2 | 0.3173 | 0.1550 | 0.3115 | 0.5077 | 100.0% | 3633.0 |
+| Union fusion (alpha=0.15) | MiniLM-L6-v2 | 0.3443 | 0.1667 | 0.3168 | 0.5411 | 100.0% | 4154.4 |
+| Adaptive (margin) | MiniLM-L6-v2 | 0.3392 | 0.1662 | 0.3115 | 0.5419 | 90.1% | 3794.5 |
+| Calibrated router (Platt) | MiniLM-L6-v2 | 0.3443 | 0.1667 | 0.3168 | 0.5411 | 100.0% | 4154.4 |
+| Gain router (lambda) | MiniLM-L6-v2 | 0.3392 | 0.1642 | 0.3106 | 0.5325 | 90.4% | 3805.7 |
+| Oracle (upper bound) | MiniLM-L6-v2 | 0.3755 | 0.1833 | 0.2863 | 0.5824 | 40.2% | 1983.6 |
+| Dense only | bge-small-en-v1.5 | 0.3461 | 0.1628 | 0.2967 | 0.5364 | 100.0% | 3633.0 |
+| Union fusion (alpha=0.05) | bge-small-en-v1.5 | 0.3596 | 0.1691 | 0.2967 | 0.5584 | 100.0% | 4154.4 |
+| Adaptive (margin) | bge-small-en-v1.5 | 0.3549 | 0.1694 | 0.2923 | 0.5597 | 90.1% | 3794.5 |
+| Calibrated router (Platt) | bge-small-en-v1.5 | 0.3596 | 0.1691 | 0.2967 | 0.5584 | 100.0% | 4154.4 |
+| Gain router (lambda) | bge-small-en-v1.5 | 0.3577 | 0.1685 | 0.2957 | 0.5572 | 97.2% | 4053.2 |
+| Oracle (upper bound) | bge-small-en-v1.5 | 0.3866 | 0.1845 | 0.2760 | 0.6062 | 39.6% | 1961.1 |
+
+![Cross-dataset nDCG by stage and policy](results/figures/cross_dataset_ndcg.png)
+
+*Figure 5 — Held-out test nDCG@10 by dataset, dense stage and policy, from
+`results/beir_cross_dataset.json` (regenerate with `make figures`).*
+
+Reading the two tables together, honestly:
+
+1. **The stronger dense model helps everywhere, and changes the fusion
+   asymmetry.** bge-small dense-only beats BM25 on both datasets
+   (SciFact 0.7005 vs 0.6666; NFCorpus 0.3461 vs 0.3091), where MiniLM
+   dense-only did not beat BM25 on SciFact (0.6451) and only edged it on
+   NFCorpus (0.3173). Tuned alpha falls monotonically with dense-stage
+   strength on both datasets (SciFact 0.75 → 0.30 → 0.05; NFCorpus
+   0.65 → 0.15 → 0.05): with bge, union fusion is 95% dense score. Union
+   fusion gains over BM25 are significant for every neural combination
+   (SciFact bge +0.0584, 95% CI [+0.0278, +0.0904], Holm p = 0.0024;
+   NFCorpus bge +0.0505, CI [+0.0317, +0.0697], Holm p < 0.001; NFCorpus
+   MiniLM +0.0352, Holm p = 0.0016) and for LSA on NFCorpus (+0.0229,
+   Holm p < 0.001) — unlike LSA on SciFact (+0.0027, p = 0.58), where the
+   weak stage barely helps. Macro-averaged across the two datasets
+   (unweighted mean of dataset nDCG@10), union fusion is 0.5006 (LSA),
+   0.5271 (MiniLM) and 0.5423 (bge) vs 0.4879 for BM25.
+2. **Margin routing still escalates almost everything when fusion helps.**
+   With neural stages the tuned margin router escalates 90.7% (SciFact)
+   and 90.1% (NFCorpus) of test queries and is statistically
+   indistinguishable from always-on union fusion, replicating Study 2 on a
+   second dataset. The oracle headroom also replicates and grows with
+   dense quality (SciFact bge oracle 0.7726 at 25.3% escalation;
+   NFCorpus bge oracle 0.3866 at 39.6%).
+3. **The calibrated router captures a little of that headroom on SciFact,
+   none on NFCorpus.** On SciFact × bge it escalates 72.0% of queries
+   (vs 90.7% margin) at nDCG@10 0.7289 — above always-on union (0.7251)
+   and margin routing (0.7272), at 18% lower mean cost units than
+   always-on — but neither difference is significant (vs union
+   +0.0038, p = 0.36; vs margin +0.0017, p = 0.64). On SciFact × MiniLM
+   it matches margin routing's nDCG (0.7121) at lower escalation
+   (85.7% vs 90.7%). On SciFact × LSA, where the margin router never
+   escalates, the calibrated router escalates 5.3% and gains +0.0013
+   (p = 0.038 unadjusted, Holm p = 0.27 — not significant after
+   correction). On NFCorpus × neural stages the tuned probability
+   threshold is so low that the calibrated router escalates 100% of test
+   queries and exactly reproduces always-on union fusion; on
+   NFCorpus × LSA it escalates 56.7% but *loses* to always-on fusion
+   (0.3251 vs 0.3320, Holm p = 0.039). The gain router behaves similarly
+   (best case SciFact × bge 0.7293 at 83.0% escalation). A learned router
+   on ~300–800 tuning queries is therefore **not** shown to beat the
+   single-threshold router reliably; the oracle gap remains mostly
+   uncaptured.
+4. **Calibration quality is reasonable; discrimination is the limit.**
+   Held-out ECE after Platt scaling is 0.012–0.087 across combinations
+   and AUROC for predicting whether fusion helps is 0.58–0.78 (highest
+   where the dense stage is strongest, SciFact × bge 0.781; near chance
+   for NFCorpus × LSA, 0.579). Platt/isotonic scaling fitted on
+   out-of-fold tuning predictions does not consistently improve held-out
+   ECE over the raw logistic probabilities — the raw model is already
+   roughly calibrated at these sample sizes, and bin counts at high
+   predicted probabilities are small (see reliability bins in the JSON).
+
+| Dataset x stage | Base rate helps | AUROC | ECE raw→Platt→isotonic | Brier (Platt) | Prob. threshold | Conformal 90% coverage (width) |
+|---|---|---|---|---|---|---|
+| SciFact × LSA-256 | 0.093 | 0.645 | 0.027→0.012→0.038 | 0.083 | 0.206 | 0.890 (0.082) |
+| SciFact × MiniLM-L6-v2 | 0.207 | 0.742 | 0.033→0.039→0.033 | 0.147 | 0.053 | 0.920 (0.728) |
+| SciFact × bge-small-en-v1.5 | 0.253 | 0.781 | 0.044→0.046→0.042 | 0.157 | 0.128 | 0.880 (0.885) |
+| NFCorpus × LSA-256 | 0.307 | 0.579 | 0.062→0.054→0.061 | 0.208 | 0.307 | 0.895 (0.200) |
+| NFCorpus × MiniLM-L6-v2 | 0.402 | 0.618 | 0.056→0.043→0.049 | 0.233 | 0.223 | 0.882 (0.463) |
+| NFCorpus × bge-small-en-v1.5 | 0.396 | 0.601 | 0.088→0.087→0.090 | 0.243 | 0.403 | 0.898 (0.544) |
+
+![Calibration reliability diagram](results/figures/calibration_reliability.png)
+
+*Figure 6 — Reliability diagram for P(fusion helps) on the held-out test
+splits, neural stages, raw vs Platt-calibrated. High-probability bins
+contain few queries, so their observed rates are noisy; bin counts are in
+`results/beir_cross_dataset.json`.*
+
+5. **Conformal intervals cover at close to the nominal rate, but are wide
+   where it matters.** Split-conformal 90% gain intervals (quantile from
+   out-of-fold tuning residuals) achieve 0.88–0.92 empirical coverage on
+   the held-out splits. Their width is the honest part: 0.082 nDCG for
+   SciFact × LSA (gain is almost always ~0) but 0.73–0.89 for SciFact
+   neural stages — per-query fusion gain is genuinely hard to pin down
+   from pre-dense features, and the interval says so.
+6. **Transfer is asymmetric and not reliably safe.** Settings tuned on
+   SciFact transfer to NFCorpus surprisingly well for neural stages
+   (MiniLM union with SciFact alpha = 0.30 reaches 0.3510 on NFCorpus
+   test, *above* the natively tuned alpha = 0.15 union at 0.3443 —
+   dev-split tuning is itself noisy at 324 queries), while
+   NFCorpus → SciFact transfer loses ~0.01 nDCG for MiniLM
+   (adaptive 0.7023 vs native 0.7121) and the LSA router tuned to
+   never-escalate on SciFact collapses NFCorpus adaptive quality to
+   0.3086 (vs 0.3275 native). Transferred calibrated routers show the
+   same pattern, including degenerate 100% escalation in the
+   NFCorpus → SciFact direction. Tuned routing settings should be
+   re-tuned per dataset/corpus; alpha transfers better than tau.
+
+| Model | Source → target | alpha src/native | tau src/native | Union (src alpha) | Adaptive transferred (esc.) | Adaptive native | Calibrated transferred (esc.) | Calibrated native |
+|---|---|---|---|---|---|---|---|---|
+| lsa-256 | scifact → nfcorpus | 0.75/0.65 | 0.000/0.284 | 0.3266 | 0.3086 (12.4%) | 0.3275 | 0.3102 (8.4%) | 0.3251 |
+| lsa-256 | nfcorpus → scifact | 0.65/0.75 | 0.284/0.000 | 0.6708 | 0.6680 (65.3%) | 0.6666 | 0.6737 (70.3%) | 0.6679 |
+| minilm-l6-v2 | scifact → nfcorpus | 0.30/0.15 | 0.544/0.284 | 0.3510 | 0.3496 (98.5%) | 0.3392 | 0.3489 (97.5%) | 0.3443 |
+| minilm-l6-v2 | nfcorpus → scifact | 0.15/0.30 | 0.284/0.544 | 0.7002 | 0.7023 (65.3%) | 0.7121 | 0.7002 (100.0%) | 0.7121 |
+| bge-small-en-v1.5 | scifact → nfcorpus | 0.05/0.05 | 0.544/0.284 | 0.3596 | 0.3579 (98.5%) | 0.3549 | 0.3564 (93.2%) | 0.3596 |
+| bge-small-en-v1.5 | nfcorpus → scifact | 0.05/0.05 | 0.284/0.544 | 0.7251 | 0.7290 (65.3%) | 0.7272 | 0.7251 (100.0%) | 0.7289 |
+
+### Latency profile (single-query, held-out test queries)
+
+Mean (p95) milliseconds per query, batch = 1, warm-up discarded. Machine:
+Linux x86_64, 4 logical CPUs (shared/contended — load average at profile
+time is recorded in the JSON), Python 3.12.3, numpy 1.26.4, ONNX Runtime
+1.32.0. **These latencies describe this implementation on this contended
+machine, not the algorithms**; several means exceed their p95 because of
+contention spikes, which is reported as measured rather than cleaned up.
+Batch-amortised encoding (batch 128) is a different regime and is never
+mixed into the single-query numbers.
+
+| Dataset x model | BM25 | Query encode (single) | Dense scan | Fusion | E2E always-fuse | E2E adaptive | Batch-amortised encode/query |
+|---|---|---|---|---|---|---|---|
+| SciFact × MiniLM-L6-v2 | 6.77 (p95 32.26) | 32.34 (p95 80.53) | 2.42 (p95 3.96) | 0.67 (p95 0.39) | 53.19 (p95 99.25) | 47.83 (p95 93.86) | 17.71 |
+| SciFact × bge-small-en-v1.5 | 8.18 (p95 34.47) | 93.89 (p95 168.93) | 2.93 (p95 3.68) | 0.39 (p95 0.21) | 96.97 (p95 178.99) | 88.92 (p95 190.14) | 47.32 |
+| NFCorpus × MiniLM-L6-v2 | 2.01 (p95 3.81) | 14.08 (p95 73.07) | 8.44 (p95 64.38) | 0.61 (p95 0.38) | 24.69 (p95 76.61) | 18.16 (p95 72.58) | 7.39 |
+| NFCorpus × bge-small-en-v1.5 | 1.68 (p95 3.68) | 50.65 (p95 90.35) | 3.66 (p95 6.52) | 0.61 (p95 0.21) | 53.64 (p95 103.13) | 46.90 (p95 101.77) | 23.50 |
+
+![Latency profile by stage](results/figures/latency_profile.png)
+
+*Figure 7 — Mean single-query latency by stage (log scale), from
+`results/beir_cross_dataset.json`.*
+
+What the profile shows: **query encoding dominates end-to-end latency**
+for neural stages (SciFact single-query encode mean 32.3 ms MiniLM /
+93.9 ms bge, vs BM25 6.8–8.2 ms, exact dense scan 2.4–2.9 ms over 5,183
+documents, fusion < 1 ms). Adaptive routing therefore saves latency only
+in proportion to queries it does *not* escalate: at ~90% escalation the
+end-to-end saving vs always-fuse is ~10% (SciFact MiniLM 47.8 vs 53.2 ms;
+bge 88.9 vs 97.0 ms), mirroring the cost-unit saving. Corpus encoding is
+the offline price of the stronger model: batch-amortised document encoding
+took 734 s (MiniLM) vs 1,553 s (bge) for SciFact and 486 s vs 837 s for
+NFCorpus on this machine; BM25 index build is ~1–2 s and the dense matrix
+is 8.0 MB (SciFact) / 5.6 MB (NFCorpus) at 384 dims. At larger corpus
+sizes the exact scan and encoding economics change (ANN indexing is not
+measured here).
+
+### Limits of Study 4
+
+- Two small BEIR datasets, one stronger model, 256-token truncation for
+  both neural models, exact search, and tuning splits of 324–809 queries.
+  Calibration/conformal estimates at these sizes have wide uncertainty;
+  ECE in particular is binning-sensitive.
+- The calibrated router's features are all BM25/query-side; dense-side
+  signals (e.g. dense score dispersion) would require running the dense
+  stage and so cannot decide whether to run it, though they could decide
+  fusion weights — not tested here.
+- Latencies are single-machine, contended-CPU measurements of a Python +
+  ONNX Runtime implementation; they rank stages within this system and
+  should not be quoted as model/hardware benchmarks.
+- Transfer is tested between two biomedical-adjacent BEIR datasets only;
+  nothing here measures transfer to other domains, languages, or corpus
+  scales.
 
 ## Synthetic Prototype (Secondary)
 
@@ -712,7 +1025,7 @@ python3 evaluate.py          # regenerates synthetic results/ tables
 
 ## Project Files, Contributing and Licence
 
-- [`CHANGELOG.md`](CHANGELOG.md) — version history; current version 0.3.0.
+- [`CHANGELOG.md`](CHANGELOG.md) — version history; current version 1.1.0.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup, checks (`make lint`,
   `make test`), and the evaluation-protocol rules contributors are asked to
   preserve (tune on the tuning split only, report negative results as
@@ -723,14 +1036,19 @@ python3 evaluate.py          # regenerates synthetic results/ tables
   `python3 evaluate_neural.py --config config.toml`.
 - [`results/`](results/) — recorded runs: `beir_scifact.{json,md}` (LSA
   study), `beir_scifact_neural.{json,md}` (MiniLM study),
-  `results.{json,md}` (synthetic prototype), and `figures/*.png` rendered
-  from the JSON files with `make figures`.
+  `beir_cross_dataset.{json,md}` (cross-dataset / calibrated-routing /
+  latency study, 1.1.0), `results.{json,md}` (synthetic prototype), and
+  `figures/*.png` rendered from the JSON files with `make figures`.
+- [`Dockerfile`](Dockerfile) — reproducible image (Python 3.12 slim,
+  non-root user); the default command runs the 111 offline tests, and
+  `adaptive-retrieval cross` inside the image reproduces Study 4.
 - Data and model weights are downloaded at run time into the git-ignored
   `data/` directory and are never committed; see the data-and-licence notes
   in the real-data section before reusing any dataset.
 - Licence: [MIT](LICENSE) for the code in this repository. Dataset and
   model licences are separate and are documented where they are used
-  (BEIR SciFact / NFCorpus above; `all-MiniLM-L6-v2` is Apache-2.0).
+  (BEIR SciFact / NFCorpus above; `all-MiniLM-L6-v2` is Apache-2.0,
+  `bge-small-en-v1.5` is MIT).
 
 ---
 
@@ -741,12 +1059,15 @@ python3 evaluate.py          # regenerates synthetic results/ tables
 [English](#efficient-adaptive-retrieval--budget-aware-hybrid-search) | **中文版**
 
 在 BM25 之上再付费运行一个稠密（dense）检索阶段，什么时候值得？一个廉价的
-逐查询置信度信号，能否自适应地做出这个决定？本仓库在一个**真实数据基准
-（BEIR SciFact）**上研究这个问题，使用了两个强度差异很大的稠密阶段——
-TF-IDF/LSA 与 `sentence-transformers/all-MiniLM-L6-v2`——外加一个带精确成本
-证书的受控**合成原型**。超参数在 SciFact 训练集 qrels（809 条查询）上调优，
-并在评估留出测试集 qrels（300 条查询）之前冻结；下文每一个数字都来自
-[`results/`](results/) 中记录的一次运行。
+逐查询置信度信号，能否自适应地做出这个决定？本仓库在**真实数据基准
+（BEIR SciFact 与 NFCorpus）**上研究这个问题，使用了三个强度差异很大的
+稠密阶段——TF-IDF/LSA、`sentence-transformers/all-MiniLM-L6-v2` 与
+`BAAI/bge-small-en-v1.5`——外加一个带精确成本证书的受控**合成原型**。
+超参数在每个数据集的调优集上调优（SciFact 训练集 809 条查询；NFCorpus
+dev 324 条），并在评估留出测试集 qrels（300 / 323 条查询）之前冻结；
+下文每一个数字都来自 [`results/`](results/) 中记录的一次运行。1.1.0 版
+新增第二个数据集、更强的 bge 模型、校准/不确定性感知路由、跨数据集
+迁移、单查询延迟剖析与 Dockerfile。
 
 答案取决于稠密阶段的质量，两种情形在这里都被实测了。使用弱的 LSA 阶段时，
 常开的混合融合（blend fusion）相对 BM25 仅提升 +0.0027 nDCG@10（不显著，
@@ -757,7 +1078,11 @@ Holm 校正后 p < 0.001），调优后的路由器对 90.7% 的测试查询升�
 0.7121——与常开融合的差异*不*显著（p = 0.74）——而预言机（oracle）路由器
 把逐查询路由的上限界定在 0.7309，且只对 20.7% 的查询升级。调优路由器与
 预言机之间的差距，正是这个基准暴露出的开放问题：一旦融合确实优于 BM25，
-单一的 BM25 置信度阈值几乎抓不住可用的路由提升空间。
+单一的 BM25 置信度阈值几乎抓不住可用的路由提升空间。研究 4（1.1.0）在
+NFCorpus 上和 bge-small 下复现了这一模式（SciFact 并集融合 0.7251、校准
+路由器在 72.0% 升级率下 0.7289、预言机在 25.3% 升级率下 0.7726；NFCorpus
+并集 0.3596 vs BM25 0.3091）：校准的学习型路由器在 SciFact 上抓到一点
+提升空间，在 NFCorpus 上不可靠，且调优的路由设置不能可靠地跨数据集迁移。
 
 ## 目录
 
@@ -767,6 +1092,7 @@ Holm 校正后 p < 0.001），调优后的路由器对 90.7% 的测试查询升�
 - [核心结果（BEIR SciFact 测试集，300 条查询，阈值已冻结）](#核心结果beir-scifact-测试集300-条查询阈值已冻结)
 - [真实数据基准：BEIR SciFact](#真实数据基准beir-scifact)——弱 LSA 稠密阶段
 - [神经稠密基线：BEIR SciFact 上的 all-MiniLM-L6-v2](#神经稠密基线beir-scifact-上的-all-minilm-l6-v2)——强神经稠密阶段
+- [跨数据集泛化、校准路由与延迟（1.1.0）](#跨数据集泛化校准路由与延迟110)——NFCorpus、bge-small-en-v1.5、校准/不确定性、迁移、性能剖析、Docker
 - [合成原型（次要）](#合成原型次要)
   - [该原型实现了什么](#该原型实现了什么)
   - [评估协议](#评估协议)
@@ -784,13 +1110,14 @@ Holm 校正后 p < 0.001），调优后的路由器对 90.7% 的测试查询升�
 多少、以及稠密阶段的成本相对收益有多大。
 
 本仓库在严格的「训练集调优 / 测试集只评估一次」协议下，直接实测这些量，
-包含三项互补的研究：
+包含四项互补的研究：
 
 | 研究 | 数据 | 稠密阶段 | 它隔离出的结论 |
 |---|---|---|---|
 | 1. 真实数据基准 | BEIR SciFact（5,183 篇摘要；809 条调优 / 300 条测试查询） | TF-IDF/LSA-256（弱，仅用 numpy） | 融合几乎无帮助时的路由经济学：调优后的路由器理性地关闭升级 |
 | 2. 神经稠密基线 | BEIR SciFact，完全相同的协议 | `all-MiniLM-L6-v2`（384 维，精确余弦） | 融合确实有帮助时的路由经济学：调优后的路由器几乎对所有查询升级，而预言机显示更好的路由器能抓住的提升空间 |
 | 3. 合成原型 | 生成语料（320 篇文档，8 个主题） | 哈希向量（仅标准库） | 精确、可验证的机制：影响力排序的倒排表、可恢复的两阶段遍历、MaxScore/WAND 式上界证书、基于证据的弃权 |
+| 4. 跨数据集泛化（1.1.0） | BEIR SciFact + NFCorpus（3,633 篇文档；dev 324 条调优 / test 323 条留出） | LSA-256、MiniLM-L6-v2、bge-small-en-v1.5 | 结论能否迁移：更强的稠密模型、校准/不确定性感知路由、调优设置的跨数据集迁移、单查询延迟剖析 |
 
 贯穿全程的设计原则：
 
@@ -828,7 +1155,16 @@ Holm 校正后 p < 0.001），调优后的路由器对 90.7% 的测试查询升�
 4. 基于词表存在性的跨域弃权在真实数据上很弱（域内覆盖率 0.9600，域外
    弃权率 0.3622），远弱于合成域外查询上的表现——按实测报告，不做更强
    的宣称。
-5. 在合成原型中，影响力排序的倒排表是最大的收益点（60 个倒排项预算下，
+5. 跨数据集（1.1.0）：bge-small 仅稠密在两个数据集上都胜过 BM25
+   （SciFact 0.7005、NFCorpus 0.3461，BM25 为 0.6666 / 0.3091），调优的
+   融合权重移至 95% 稠密；神经阶段下间隔路由在两个数据集上仍对约 90%
+   的查询升级。校准路由器（Platt、折外拟合）在 SciFact × bge 上以
+   72.0% 升级率达到 0.7289（与常开相比不显著），但在 NFCorpus 神经
+   阶段退化为 100% 升级；留出集 ECE 为 0.012–0.087，共形 90% 增益
+   区间覆盖率 0.88–0.92、宽度最高 0.89 nDCG。查询编码主导单查询
+   延迟（SciFact 平均 MiniLM 32 ms / bge 94 ms，BM25 约 7–8 ms，稠密
+   扫描约 2–3 ms，本机有争用）。
+6. 在合成原型中，影响力排序的倒排表是最大的收益点（60 个倒排项预算下，
    5 个种子的留出集 Top-1 为 0.965 ± 0.013，而 `doc_id` 顺序为
    0.887 ± 0.025），精确上界证书能在相同准确率下减少升级次数，且在测试
    中零假阳性。
@@ -843,17 +1179,17 @@ Holm 校正后 p < 0.001），调优后的路由器对 90.7% 的测试查询升�
 ```mermaid
 flowchart TD
     subgraph offline["离线：调优与评估（不在测试集上调优）"]
-        TUNE["调优集<br/>SciFact 训练集 qrels，809 条查询<br/>（合成原型：dev 集）"]
-        TUNE -->|"网格搜索 alpha 与 tau<br/>最大化 nDCG@10 - lambda x 升级率"| PARAMS["冻结的参数<br/>alpha、tau、弃权阈值"]
-        PARAMS --> EVAL["留出集评估，仅一次<br/>SciFact 测试集 qrels，300 条查询"]
+        TUNE["调优集<br/>SciFact 训练集 809 / NFCorpus dev 324 条查询<br/>（合成原型：dev 集）"]
+        TUNE -->|"网格搜索 alpha 与 tau<br/>最大化 nDCG@10 - lambda x 升级率"| PARAMS["冻结的参数<br/>alpha、tau、弃权阈值<br/>校准路由器（Platt/等渗，OOF 拟合）"]
+        PARAMS --> EVAL["留出集评估，仅一次<br/>SciFact 测试集 300 / NFCorpus 测试集 323 条查询<br/>+ 迁移：源设置用于另一数据集"]
         EVAL --> OUT["results/*.json + 生成的 *.md<br/>图由 JSON 渲染"]
     end
 
     subgraph online["在线：逐查询自适应检索"]
         Q["查询"] --> BM25["阶段 1：BM25<br/>倒排索引，k1=1.2，b=0.75<br/>成本 = 访问的倒排项数"]
-        BM25 --> CONF{"置信度信号<br/>归一化 top-1 间隔<br/>(s1 - s2) / s1 与 tau 比较"}
+        BM25 --> CONF{"路由决策<br/>间隔 (s1-s2)/s1 与 tau 比较，或校准的<br/>P(融合有帮助) 与调优阈值比较"}
         CONF -->|"间隔不低于 tau：<br/>BM25 已自信"| R1["返回 BM25 排序"]
-        CONF -->|"间隔低于 tau：升级"| DENSE["阶段 2：稠密扫描，精确余弦<br/>LSA-256 或 MiniLM-L6-v2（384 维）<br/>成本 = 打分的文档数"]
+        CONF -->|"间隔低于 tau：升级"| DENSE["阶段 2：稠密扫描，精确余弦<br/>LSA-256、MiniLM-L6-v2 或 bge-small（384 维）<br/>成本 = 打分的文档数"]
         DENSE --> FUSE["融合<br/>分数混合（alpha）或 RRF（k=60）<br/>BM25 候选或并集候选"]
         FUSE --> R2["返回融合排序"]
         BM25 -.->|"已见词比例<br/>低于阈值"| ABSTAIN["弃权<br/>（域外查询）"]
@@ -868,23 +1204,27 @@ flowchart TD
 | 组件 | 位置 | 作用 |
 |---|---|---|
 | BM25 索引、TF-IDF/LSA 索引、混合/RRF 融合、路由、预言机、自助法、错误分析、弃权 | [`beir_real.py`](beir_real.py) | 真实数据基准核心（仅用固定版本的 numpy） |
-| MiniLM 编码器（ONNX 或 sentence-transformers）、精确稠密索引、并集融合 | [`src/efficient_adaptive_retrieval/dense.py`](src/efficient_adaptive_retrieval/dense.py) | 神经稠密阶段 |
+| MiniLM/bge 编码器（ONNX 或 sentence-transformers，均值/CLS 池化、指令前缀）、精确稠密索引、并集融合 | [`src/efficient_adaptive_retrieval/dense.py`](src/efficient_adaptive_retrieval/dense.py) | 神经稠密阶段 |
 | 神经评估协议（调优、交叉验证、显著性、报告） | [`src/efficient_adaptive_retrieval/neural_eval.py`](src/efficient_adaptive_retrieval/neural_eval.py) | 研究 2 的运行器 |
+| 跨数据集运行器、迁移、嵌入缓存 | [`src/efficient_adaptive_retrieval/cross_dataset.py`](src/efficient_adaptive_retrieval/cross_dataset.py) | 研究 4 运行器（SciFact + NFCorpus） |
+| 逻辑/增益路由器、Platt/等渗校准、ECE/Brier/AUROC、共形区间 | [`src/efficient_adaptive_retrieval/calibration.py`](src/efficient_adaptive_retrieval/calibration.py) | 路由的校准/不确定性 |
+| 单查询延迟剖析、机器上下文、索引内存 | [`src/efficient_adaptive_retrieval/profiling.py`](src/efficient_adaptive_retrieval/profiling.py) | 延迟/资源剖析 |
 | 类型化配置、日志、统计（K 折交叉验证、Holm、效应量）、绘图、CLI | [`src/efficient_adaptive_retrieval/`](src/efficient_adaptive_retrieval/) | 可安装的包（`adaptive-retrieval` 命令） |
 | 合成语料、影响力排序索引、可恢复遍历、上界证书、弃权 | [`adaptive_retrieval.py`](adaptive_retrieval.py) | 研究 3 原型（仅标准库） |
-| 单命令运行器 | [`evaluate.py`](evaluate.py)、[`evaluate_real.py`](evaluate_real.py)、[`evaluate_neural.py`](evaluate_neural.py) | 复现每项研究 |
+| 单命令运行器 | [`evaluate.py`](evaluate.py)、[`evaluate_real.py`](evaluate_real.py)、[`evaluate_neural.py`](evaluate_neural.py)、[`evaluate_cross_dataset.py`](evaluate_cross_dataset.py) | 复现每项研究 |
 | 记录的结果与图 | [`results/`](results/) | JSON + 生成的 Markdown + PNG 图 |
-| 测试（90 个，无需网络或模型下载） | [`tests/`](tests/) | 机制、确定性与协议检查 |
+| 测试（111 个，无需网络或模型下载） | [`tests/`](tests/) | 机制、确定性与协议检查 |
 
 仓库布局：
 
 ```text
 efficient-adaptive-retrieval/
 ├── README.md                  # 本文件（英文 + 完整中文翻译）
-├── CHANGELOG.md               # 版本历史（当前：0.3.0）
+├── CHANGELOG.md               # 版本历史（当前：1.1.0）
+├── Dockerfile                 # 可复现镜像；默认 CMD 运行离线测试
 ├── CONTRIBUTING.md            # 环境搭建、检查、评估协议规则
 ├── LICENSE                    # MIT
-├── Makefile                   # test / synthetic / beir / neural / figures
+├── Makefile                   # test / synthetic / beir / neural / cross / figures / docker
 ├── pyproject.toml             # 包元数据、可选依赖、CLI 入口
 ├── requirements.txt           # 记录运行所用的固定版本 numpy
 ├── config.example.toml        # 实验配置（默认值 = 记录的运行）
@@ -893,15 +1233,19 @@ efficient-adaptive-retrieval/
 ├── evaluate.py                # 合成评估运行器
 ├── evaluate_real.py           # BEIR SciFact + LSA 运行器
 ├── evaluate_neural.py         # BEIR SciFact + MiniLM 运行器（研究 2）
+├── evaluate_cross_dataset.py  # SciFact+NFCorpus、校准路由（研究 4）
 ├── src/efficient_adaptive_retrieval/
-│   ├── cli.py                 # adaptive-retrieval {info,synthetic,beir,neural,figures}
+│   ├── cli.py                 # adaptive-retrieval {info,synthetic,beir,neural,cross,figures}
 │   ├── config.py              # 类型化的实验/神经配置
-│   ├── dense.py               # MiniLM 编码器、精确索引、并集融合
+│   ├── dense.py               # MiniLM/bge 编码器、精确索引、并集融合
+│   ├── cross_dataset.py       # 研究 4：NFCorpus、迁移、嵌入缓存
+│   ├── calibration.py         # 校准路由、共形不确定性
+│   ├── profiling.py           # 单查询延迟剖析
 │   ├── neural_eval.py         # 神经研究协议与报告
 │   ├── stats.py               # K 折交叉验证、Holm 校正、效应量
 │   ├── figures.py             # 由结果 JSON 渲染 results/figures/*.png
 │   └── logging_utils.py       # 结构化日志
-├── tests/                     # 90 个测试，离线运行
+├── tests/                     # 111 个测试，离线运行
 ├── results/                   # 记录的 JSON + Markdown 表格 + figures/
 └── data/                      # 运行时下载，git 忽略，从不提交
 ```
@@ -911,21 +1255,33 @@ efficient-adaptive-retrieval/
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev,figures]"        # 包、测试、绘图
-.venv/bin/pip install -e ".[neural-onnx]"        # 经 ONNX 使用 MiniLM（无需 PyTorch）
+.venv/bin/pip install -e ".[neural-onnx]"        # 经 ONNX 使用 MiniLM/bge（无需 PyTorch）
 # 或：.venv/bin/pip install -e ".[neural]"       # 经 sentence-transformers 使用 MiniLM
 
-make test          # 90 个测试，无需网络或模型下载
+make test          # 111 个测试，无需网络或模型下载
 make beir          # BEIR SciFact，LSA 稠密阶段   -> results/beir_scifact.*
 make neural        # BEIR SciFact，MiniLM 稠密阶段 -> results/beir_scifact_neural.*
+make cross         # SciFact+NFCorpus，LSA/MiniLM/bge、校准路由、剖析
+                   #   -> results/beir_cross_dataset.*（嵌入缓存在 data/）
 make synthetic     # 合成原型                     -> results/results.*
 make figures       # 由结果 JSON 渲染 results/figures/*.png
 ```
 
-等价地，安装后的 CLI 是 `adaptive-retrieval {info,synthetic,beir,neural,figures}`
+等价地，安装后的 CLI 是
+`adaptive-retrieval {info,synthetic,beir,neural,cross,figures}`
 （可用 `--config config.toml`，见 [`config.example.toml`](config.example.toml)），
-扁平脚本 `evaluate.py` / `evaluate_real.py` / `evaluate_neural.py` 也可以直接
-运行。BEIR 数据和模型权重在运行时下载到被 git 忽略的 `data/` 目录，从不
-提交到仓库。
+扁平脚本 `evaluate.py` / `evaluate_real.py` / `evaluate_neural.py` /
+`evaluate_cross_dataset.py` 也可以直接运行。BEIR 数据和模型权重在运行时
+下载到被 git 忽略的 `data/` 目录，从不提交到仓库。
+
+Docker（无需本地 Python 环境；默认命令运行离线测试）：
+
+```bash
+docker build -t efficient-adaptive-retrieval .
+docker run --rm efficient-adaptive-retrieval                 # 111 个离线测试
+docker run --rm -v "$PWD/results:/app/results" \
+    efficient-adaptive-retrieval adaptive-retrieval cross   # 研究 4（下载数据/模型）
+```
 
 ## 核心结果（BEIR SciFact 测试集，300 条查询，阈值已冻结）
 
@@ -941,6 +1297,11 @@ make figures       # 由结果 JSON 渲染 results/figures/*.png
 | Union blend fusion (alpha=0.30) | MiniLM-L6-v2 | 0.7100 | 0.8189 | 0.9383 | 100.0% | 8089.4 |
 | Adaptive routing | MiniLM-L6-v2 | 0.7121 | 0.8222 | 0.9417 | 90.7% | 7605.6 |
 | Oracle routing (upper bound) | MiniLM-L6-v2 | 0.7309 | 0.8389 | 0.8950 | 20.7% | 3977.5 |
+| Dense only | bge-small-en-v1.5 | 0.7005 | 0.8279 | 0.9500 | 100.0% | 5183.0 |
+| Union blend fusion (alpha=0.05) | bge-small-en-v1.5 | 0.7251 | 0.8512 | 0.9500 | 100.0% | 8089.4 |
+| Adaptive routing | bge-small-en-v1.5 | 0.7272 | 0.8546 | 0.9500 | 90.7% | 7605.6 |
+| Calibrated router (Platt) | bge-small-en-v1.5 | 0.7289 | 0.8512 | 0.9533 | 72.0% | 6638.1 |
+| Oracle routing (upper bound) | bge-small-en-v1.5 | 0.7726 | 0.8779 | 0.9117 | 25.3% | 4219.4 |
 
 成本单位是确定性的操作计数（BM25 访问的倒排项数 + 稠密阶段打分的文档数），
 定义见方法一节；它们不是 FLOPs，也不包含查询编码成本（编码成本在神经
@@ -1137,7 +1498,7 @@ pip install -r requirements.txt   # numpy==1.26.4（固定版本）
 python3 evaluate_real.py          # 若缺失则下载 BEIR 数据到 data/，
                                   # 在训练集调优，测试集只评估一次，
                                   # 写出 results/beir_scifact.{json,md}
-python3 -m pytest tests/ -q       # 90 个测试（含包/CLI/神经机制）
+python3 -m pytest tests/ -q       # 111 个测试（含包/CLI/神经/校准机制）
 ```
 
 种子固定（LSA 随机化 SVD 种子 0；自助法种子 0）。确定性量（指标、成本
@@ -1254,11 +1615,241 @@ python3 -m pytest tests/ -q       # 90 个测试（含包/CLI/神经机制）
   稠密阶段成本）都可能改变每一个结论。
 - 全程使用精确搜索；在更大的语料规模下，稠密成本模型（每打分一篇文档
   一个单位）需要一个此处未测量的 ANN 召回/延迟权衡。
-- 路由器是 BM25 置信度上的单一标量阈值。预言机差距表明提升空间存在；
-  学习型路由器能否在不对 809 条调优查询过拟合的情况下抓住它，此处未
-  测试。
+- 本研究中的路由器是 BM25 置信度上的单一标量阈值。下面的研究 4 在两个
+  数据集上测试了学习型校准路由器；它只抓到预言机提升空间的一小部分，
+  且不可靠。
 - 稠密阶段将摘要截断在 256 个 token，而 BM25 看到全文；这种不对称是
   被测系统的一部分。
+
+## 跨数据集泛化、校准路由与延迟（1.1.0）
+
+研究 1–2 只在 SciFact 上调优与测试，使用一个神经模型和单阈值路由器。
+研究 4（1.1.0 新增）问的是：这些结论能否迁移。完整机器可读输出：
+[`results/beir_cross_dataset.json`](results/beir_cross_dataset.json)；
+生成的表格：[`results/beir_cross_dataset.md`](results/beir_cross_dataset.md)。
+用 `make cross` / `adaptive-retrieval cross` /
+`python3 evaluate_cross_dataset.py` 复现。
+
+### 设计
+
+- **第二个数据集。** BEIR NFCorpus——3,633 篇营养/医学文档，分级相关性
+  （dev/test qrels 为 1–2 级；nDCG 使用增益 `2^rel - 1`，与 SciFact
+  同一实现，而 SciFact 相关性为二值，增益约定不影响结果）。调优集为
+  BEIR **dev** qrels（324 条查询）；留出测试集为 BEIR **test** qrels
+  （323 条查询），冻结设置后只评估一次——与 SciFact（训练集 809 →
+  测试集 300）同一协议。NFCorpus 比 SciFact 稠密得多：每条测试查询约
+  38 篇判定相关文档，SciFact 约 1.1 篇，因此 Recall@10 结构性偏低
+  （约 0.15），不可跨数据集比较。数据集许可说明见上文真实数据一节；
+  本仓库不重新分发任何数据。
+- **两个数据集上各三个稠密阶段**，全程使用并集候选混合融合（alpha
+  网格 0.00–1.00、步长 0.05，每个组合在调优集上调优）：TF-IDF/LSA-256、
+  `all-MiniLM-L6-v2`，以及更强的 **`BAAI/bge-small-en-v1.5`**（MIT
+  许可、384 维、固定版本 `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`、
+  模型仓库的 ONNX 导出、按其发布的 `1_Pooling/config.json` 使用
+  **CLS 池化**、仅对查询应用模型卡的查询指令前缀
+  `"Represent this sentence for searching relevant passages: "`）。
+  两个神经模型都使用与记录的 MiniLM 运行相同的 256 token 截断预算
+  （bge 支持 512；该上限是可比性选择，在此明示）。全程精确余弦搜索。
+  嵌入缓存在 `data/embedding-cache/`（git 忽略），带模型版本/池化/
+  前缀/编码时间元数据，重跑无需重新编码；复用前按请求的文档/查询
+  id 列表校验缓存。
+- **校准路由。** 一个逻辑回归路由器（numpy、L2 正则、确定性）用稠密
+  阶段运行*之前*可得的六个特征预测
+  `P(并集融合 nDCG@10 > BM25 nDCG@10)`：BM25 间隔、证据、已见词
+  比例、log 查询长度、log BM25 最高分、log 访问倒排项数。Platt 与
+  等渗校准器、概率阈值（按同一效用
+  `nDCG@10 - lambda * 升级率` 选择，lambda = 0.01）以及分拆共形残差
+  分位数，全部在**调优集内部的 5 折折外（out-of-fold）预测**上拟合；
+  然后路由器在完整调优集上重拟合，冻结的流水线在留出集上只评估
+  一次。一个预测带符号 nDCG 增益的岭回归器支持期望效用路由（当预测
+  增益超过 lambda 时升级）与共形增益区间。实现：
+  [`calibration.py`](src/efficient_adaptive_retrieval/calibration.py)。
+- **迁移。** 每个数据集调优得到的 alpha、tau 与校准路由器**原样**
+  应用到另一数据集的测试集（同一稠密阶段），并与本机调优设置比较。
+- **延迟剖析。** 留出测试查询上的单查询（batch = 1）逐阶段与端到端
+  延迟（丢弃预热），另单独报告批量摊销编码吞吐、索引构建时间与索引
+  内存，并附机器上下文。实现：
+  [`profiling.py`](src/efficient_adaptive_retrieval/profiling.py)。
+
+### 结果：SciFact（留出测试集，300 条查询）
+
+| 策略 | 稠密阶段 | nDCG@10 | Recall@10 | Recall@100 | MRR@10 | 升级率 | 平均成本单位 |
+|---|---|---|---|---|---|---|---|
+| 仅 BM25 | — | 0.6666 | 0.7866 | 0.8826 | 0.6355 | 0.0% | 2906.4 |
+| 仅稠密 | LSA-256 | 0.4767 | 0.6371 | 0.8893 | 0.4345 | 100.0% | 5183.0 |
+| 并集融合 (alpha=0.75) | LSA-256 | 0.6693 | 0.7981 | 0.8826 | 0.6346 | 100.0% | 8089.4 |
+| 自适应（间隔阈值） | LSA-256 | 0.6666 | 0.7866 | 0.8826 | 0.6355 | 0.0% | 2906.4 |
+| 校准路由器（Platt） | LSA-256 | 0.6679 | 0.7866 | 0.8826 | 0.6373 | 5.3% | 3182.8 |
+| 增益路由器（λ） | LSA-256 | 0.6685 | 0.7866 | 0.8826 | 0.6379 | 24.3% | 4167.6 |
+| 预言机（上界） | LSA-256 | 0.6801 | 0.8048 | 0.8826 | 0.6471 | 9.3% | 3390.1 |
+| 仅稠密 | MiniLM-L6-v2 | 0.6451 | 0.7833 | 0.9250 | 0.6047 | 100.0% | 5183.0 |
+| 并集融合 (alpha=0.30) | MiniLM-L6-v2 | 0.7100 | 0.8189 | 0.9383 | 0.6793 | 100.0% | 8089.4 |
+| 自适应（间隔阈值） | MiniLM-L6-v2 | 0.7121 | 0.8222 | 0.9417 | 0.6810 | 90.7% | 7605.6 |
+| 校准路由器（Platt） | MiniLM-L6-v2 | 0.7121 | 0.8222 | 0.9417 | 0.6810 | 85.7% | 7346.5 |
+| 增益路由器（λ） | MiniLM-L6-v2 | 0.7116 | 0.8222 | 0.9450 | 0.6809 | 79.3% | 7018.2 |
+| 预言机（上界） | MiniLM-L6-v2 | 0.7309 | 0.8389 | 0.8950 | 0.7004 | 20.7% | 3977.5 |
+| 仅稠密 | bge-small-en-v1.5 | 0.7005 | 0.8279 | 0.9500 | 0.6669 | 100.0% | 5183.0 |
+| 并集融合 (alpha=0.05) | bge-small-en-v1.5 | 0.7251 | 0.8512 | 0.9500 | 0.6920 | 100.0% | 8089.4 |
+| 自适应（间隔阈值） | bge-small-en-v1.5 | 0.7272 | 0.8546 | 0.9500 | 0.6937 | 90.7% | 7605.6 |
+| 校准路由器（Platt） | bge-small-en-v1.5 | 0.7289 | 0.8512 | 0.9533 | 0.6972 | 72.0% | 6638.1 |
+| 增益路由器（λ） | bge-small-en-v1.5 | 0.7293 | 0.8546 | 0.9533 | 0.6964 | 83.0% | 7208.3 |
+| 预言机（上界） | bge-small-en-v1.5 | 0.7726 | 0.8779 | 0.9117 | 0.7456 | 25.3% | 4219.4 |
+
+### 结果：NFCorpus（留出测试集，323 条查询）
+
+| 策略 | 稠密阶段 | nDCG@10 | Recall@10 | Recall@100 | MRR@10 | 升级率 | 平均成本单位 |
+|---|---|---|---|---|---|---|---|
+| 仅 BM25 | — | 0.3091 | 0.1518 | 0.2328 | 0.5141 | 0.0% | 521.4 |
+| 仅稠密 | LSA-256 | 0.2865 | 0.1439 | 0.2864 | 0.4479 | 100.0% | 3633.0 |
+| 并集融合 (alpha=0.65) | LSA-256 | 0.3320 | 0.1699 | 0.2856 | 0.5284 | 100.0% | 4154.4 |
+| 自适应（间隔阈值） | LSA-256 | 0.3275 | 0.1661 | 0.2779 | 0.5272 | 90.1% | 3794.5 |
+| 校准路由器（Platt） | LSA-256 | 0.3251 | 0.1662 | 0.2817 | 0.5242 | 56.7% | 2579.7 |
+| 增益路由器（λ） | LSA-256 | 0.3220 | 0.1630 | 0.2829 | 0.5232 | 51.7% | 2399.8 |
+| 预言机（上界） | LSA-256 | 0.3386 | 0.1724 | 0.2666 | 0.5407 | 30.7% | 1634.9 |
+| 仅稠密 | MiniLM-L6-v2 | 0.3173 | 0.1550 | 0.3115 | 0.5077 | 100.0% | 3633.0 |
+| 并集融合 (alpha=0.15) | MiniLM-L6-v2 | 0.3443 | 0.1667 | 0.3168 | 0.5411 | 100.0% | 4154.4 |
+| 自适应（间隔阈值） | MiniLM-L6-v2 | 0.3392 | 0.1662 | 0.3115 | 0.5419 | 90.1% | 3794.5 |
+| 校准路由器（Platt） | MiniLM-L6-v2 | 0.3443 | 0.1667 | 0.3168 | 0.5411 | 100.0% | 4154.4 |
+| 增益路由器（λ） | MiniLM-L6-v2 | 0.3392 | 0.1642 | 0.3106 | 0.5325 | 90.4% | 3805.7 |
+| 预言机（上界） | MiniLM-L6-v2 | 0.3755 | 0.1833 | 0.2863 | 0.5824 | 40.2% | 1983.6 |
+| 仅稠密 | bge-small-en-v1.5 | 0.3461 | 0.1628 | 0.2967 | 0.5364 | 100.0% | 3633.0 |
+| 并集融合 (alpha=0.05) | bge-small-en-v1.5 | 0.3596 | 0.1691 | 0.2967 | 0.5584 | 100.0% | 4154.4 |
+| 自适应（间隔阈值） | bge-small-en-v1.5 | 0.3549 | 0.1694 | 0.2923 | 0.5597 | 90.1% | 3794.5 |
+| 校准路由器（Platt） | bge-small-en-v1.5 | 0.3596 | 0.1691 | 0.2967 | 0.5584 | 100.0% | 4154.4 |
+| 增益路由器（λ） | bge-small-en-v1.5 | 0.3577 | 0.1685 | 0.2957 | 0.5572 | 97.2% | 4053.2 |
+| 预言机（上界） | bge-small-en-v1.5 | 0.3866 | 0.1845 | 0.2760 | 0.6062 | 39.6% | 1961.1 |
+
+![按阶段与策略的跨数据集 nDCG](results/figures/cross_dataset_ndcg.png)
+
+*图 5 —— 按数据集、稠密阶段与策略的留出测试集 nDCG@10，数据来自
+`results/beir_cross_dataset.json`（用 `make figures` 重新生成）。*
+
+把两张表放在一起诚实地读：
+
+1. **更强的稠密模型在各处都有帮助，并改变融合的不对称性。**
+   bge-small 仅稠密在两个数据集上都胜过 BM25（SciFact 0.7005 vs
+   0.6666；NFCorpus 0.3461 vs 0.3091），而 MiniLM 仅稠密在 SciFact
+   上没有胜过 BM25（0.6451），在 NFCorpus 上仅略胜（0.3173）。调优
+   alpha 随稠密阶段强度在两个数据集上单调下降（SciFact
+   0.75 → 0.30 → 0.05；NFCorpus 0.65 → 0.15 → 0.05）：使用 bge 时，
+   并集融合 95% 是稠密分数。并集融合相对 BM25 的增益在每个神经组合
+   上都显著（SciFact bge +0.0584，95% CI [+0.0278, +0.0904]，Holm
+   p = 0.0024；NFCorpus bge +0.0505，CI [+0.0317, +0.0697]，Holm
+   p < 0.001；NFCorpus MiniLM +0.0352，Holm p = 0.0016），LSA 在
+   NFCorpus 上也显著（+0.0229，Holm p < 0.001）——不同于 LSA 在
+   SciFact 上（+0.0027，p = 0.58），弱阶段在那里几乎没有帮助。跨
+   两个数据集宏平均（数据集 nDCG@10 的无权平均），并集融合为
+   0.5006（LSA）、0.5271（MiniLM）、0.5423（bge），BM25 为 0.4879。
+2. **当融合有帮助时，间隔路由仍几乎全部升级。** 神经阶段下调优的
+   间隔路由器对 90.7%（SciFact）与 90.1%（NFCorpus）的测试查询升级，
+   与常开并集融合统计上不可区分，在第二个数据集上复现了研究 2。
+   预言机提升空间同样复现，并随稠密质量增大（SciFact bge 预言机
+   0.7726、升级 25.3%；NFCorpus bge 预言机 0.3866、升级 39.6%）。
+3. **校准路由器在 SciFact 上抓到一点提升空间，在 NFCorpus 上没有。**
+   SciFact × bge 上它对 72.0% 的查询升级（间隔路由 90.7%），
+   nDCG@10 为 0.7289——高于常开并集（0.7251）与间隔路由（0.7272），
+   平均成本单位比常开低 18%——但两个差异都不显著（vs 并集 +0.0038，
+   p = 0.36；vs 间隔 +0.0017，p = 0.64）。SciFact × MiniLM 上它以
+   更低升级率（85.7% vs 90.7%）达到与间隔路由相同的 nDCG
+   （0.7121）。SciFact × LSA 上间隔路由器从不升级，校准路由器升级
+   5.3%、增益 +0.0013（未校正 p = 0.038，Holm p = 0.27——校正后不
+   显著）。NFCorpus × 神经阶段上调优的概率阈值过低，校准路由器对
+   100% 的测试查询升级、精确复现常开并集融合；NFCorpus × LSA 上它
+   升级 56.7% 却*输给*常开融合（0.3251 vs 0.3320，Holm p = 0.039）。
+   增益路由器表现类似（最好情形 SciFact × bge 0.7293、升级
+   83.0%）。因此，在约 300–800 条调优查询上训练的学习型路由器
+   **并未**被证明能可靠胜过单阈值路由器；预言机差距大多仍未被抓住。
+4. **校准质量合理；判别力是上限。** Platt 缩放后留出集 ECE 在各组合
+   为 0.012–0.087，预测融合是否有帮助的 AUROC 为 0.58–0.78（稠密
+   阶段最强处最高，SciFact × bge 0.781；NFCorpus × LSA 接近随机，
+   0.579）。在折外调优预测上拟合的 Platt/等渗缩放，并未一致改善
+   留出集 ECE（相对原始逻辑概率）——在这一样本量下原始模型已经大致
+   校准，且高预测概率区间的箱计数很小（见 JSON 中的可靠性箱）。
+
+| 数据集 × 阶段 | 融合有帮助的基率 | AUROC | ECE 原始→Platt→等渗 | Brier（Platt） | 概率阈值 | 共形 90% 覆盖率（宽度） |
+|---|---|---|---|---|---|---|
+| SciFact × LSA-256 | 0.093 | 0.645 | 0.027→0.012→0.038 | 0.083 | 0.206 | 0.890 (0.082) |
+| SciFact × MiniLM-L6-v2 | 0.207 | 0.742 | 0.033→0.039→0.033 | 0.147 | 0.053 | 0.920 (0.728) |
+| SciFact × bge-small-en-v1.5 | 0.253 | 0.781 | 0.044→0.046→0.042 | 0.157 | 0.128 | 0.880 (0.885) |
+| NFCorpus × LSA-256 | 0.307 | 0.579 | 0.062→0.054→0.061 | 0.208 | 0.307 | 0.895 (0.200) |
+| NFCorpus × MiniLM-L6-v2 | 0.402 | 0.618 | 0.056→0.043→0.049 | 0.233 | 0.223 | 0.882 (0.463) |
+| NFCorpus × bge-small-en-v1.5 | 0.396 | 0.601 | 0.088→0.087→0.090 | 0.243 | 0.403 | 0.898 (0.544) |
+
+![校准可靠性图](results/figures/calibration_reliability.png)
+
+*图 6 —— 留出测试集上 P(融合有帮助) 的可靠性图，神经阶段，原始 vs
+Platt 校准。高概率箱包含的查询很少，其观测率噪声大；箱计数在
+`results/beir_cross_dataset.json` 中。*
+
+5. **共形区间覆盖率接近名义水平，但关键处很宽。** 分拆共形 90%
+   增益区间（分位数来自折外调优残差）在留出集上达到 0.88–0.92 的
+   经验覆盖率。其宽度是诚实的部分：SciFact × LSA 为 0.082 nDCG
+   （增益几乎总是约 0），但 SciFact 神经阶段为 0.73–0.89——逐查询
+   融合增益确实难以从稠密前特征确定，区间如实表明了这一点。
+6. **迁移不对称，且不可靠地安全。** 在 SciFact 上调优的设置迁移到
+   NFCorpus 时，神经阶段出人意料地好（MiniLM 并集使用 SciFact
+   alpha = 0.30 在 NFCorpus 测试集达到 0.3510，*高于*本机调优
+   alpha = 0.15 的并集 0.3443——324 条查询的 dev 集调优本身就有
+   噪声），而 NFCorpus → SciFact 迁移使 MiniLM 损失约 0.01 nDCG
+   （自适应 0.7023 vs 本机 0.7121），且在 SciFact 上调优为从不升级的
+   LSA 路由器使 NFCorpus 自适应质量塌陷到 0.3086（本机 0.3275）。
+   迁移的校准路由器呈现同样模式，包括 NFCorpus → SciFact 方向退化
+   为 100% 升级。调优的路由设置应按数据集/语料重新调优；alpha 比
+   tau 更可迁移。
+
+| 模型 | 源 → 目标 | alpha 源/本机 | tau 源/本机 | 并集（源 alpha） | 自适应迁移（升级率） | 本机自适应 | 校准路由器迁移（升级率） | 本机校准路由器 |
+|---|---|---|---|---|---|---|---|---|
+| lsa-256 | scifact → nfcorpus | 0.75/0.65 | 0.000/0.284 | 0.3266 | 0.3086 (12.4%) | 0.3275 | 0.3102 (8.4%) | 0.3251 |
+| lsa-256 | nfcorpus → scifact | 0.65/0.75 | 0.284/0.000 | 0.6708 | 0.6680 (65.3%) | 0.6666 | 0.6737 (70.3%) | 0.6679 |
+| minilm-l6-v2 | scifact → nfcorpus | 0.30/0.15 | 0.544/0.284 | 0.3510 | 0.3496 (98.5%) | 0.3392 | 0.3489 (97.5%) | 0.3443 |
+| minilm-l6-v2 | nfcorpus → scifact | 0.15/0.30 | 0.284/0.544 | 0.7002 | 0.7023 (65.3%) | 0.7121 | 0.7002 (100.0%) | 0.7121 |
+| bge-small-en-v1.5 | scifact → nfcorpus | 0.05/0.05 | 0.544/0.284 | 0.3596 | 0.3579 (98.5%) | 0.3549 | 0.3564 (93.2%) | 0.3596 |
+| bge-small-en-v1.5 | nfcorpus → scifact | 0.05/0.05 | 0.284/0.544 | 0.7251 | 0.7290 (65.3%) | 0.7272 | 0.7251 (100.0%) | 0.7289 |
+
+### 延迟剖析（单查询，留出测试查询）
+
+每查询平均（p95）毫秒，batch = 1，丢弃预热。机器：Linux x86_64、
+4 个逻辑 CPU（共享/有争用——剖析时的负载均值记录在 JSON 中）、
+Python 3.12.3、numpy 1.26.4、ONNX Runtime 1.32.0。**这些延迟描述
+的是这一实现在这台有争用的机器上的表现，不是算法本身**；若干平均值
+因争用尖峰超过其 p95，按实测报告而非清理。批量摊销编码（batch 128）
+是另一 regime，从不混入单查询数字。
+
+| 数据集 × 模型 | BM25 | 查询编码（单条） | 稠密扫描 | 融合 | 端到端常开 | 端到端自适应 | 批量摊销编码/查询 |
+|---|---|---|---|---|---|---|---|
+| SciFact × MiniLM-L6-v2 | 6.77 (p95 32.26) | 32.34 (p95 80.53) | 2.42 (p95 3.96) | 0.67 (p95 0.39) | 53.19 (p95 99.25) | 47.83 (p95 93.86) | 17.71 |
+| SciFact × bge-small-en-v1.5 | 8.18 (p95 34.47) | 93.89 (p95 168.93) | 2.93 (p95 3.68) | 0.39 (p95 0.21) | 96.97 (p95 178.99) | 88.92 (p95 190.14) | 47.32 |
+| NFCorpus × MiniLM-L6-v2 | 2.01 (p95 3.81) | 14.08 (p95 73.07) | 8.44 (p95 64.38) | 0.61 (p95 0.38) | 24.69 (p95 76.61) | 18.16 (p95 72.58) | 7.39 |
+| NFCorpus × bge-small-en-v1.5 | 1.68 (p95 3.68) | 50.65 (p95 90.35) | 3.66 (p95 6.52) | 0.61 (p95 0.21) | 53.64 (p95 103.13) | 46.90 (p95 101.77) | 23.50 |
+
+![按阶段的延迟剖析](results/figures/latency_profile.png)
+
+*图 7 —— 按阶段的平均单查询延迟（对数尺度），数据来自
+`results/beir_cross_dataset.json`。*
+
+剖析表明：神经阶段**查询编码主导端到端延迟**（SciFact 单查询编码
+平均 MiniLM 32.3 ms / bge 93.9 ms，BM25 6.8–8.2 ms，5,183 篇文档上
+精确稠密扫描 2.4–2.9 ms，融合 < 1 ms）。因此自适应路由节省的延迟
+只与它*不*升级的查询比例成正比：约 90% 升级时，端到端相对常开融合
+的节省约 10%（SciFact MiniLM 47.8 vs 53.2 ms；bge 88.9 vs
+97.0 ms），与成本单位的节省一致。语料编码是更强模型的离线代价：
+本机上批量摊销文档编码 SciFact 用 734 s（MiniLM）vs 1,553 s（bge），
+NFCorpus 用 486 s vs 837 s；BM25 索引构建约 1–2 s，384 维稠密矩阵
+为 8.0 MB（SciFact）/ 5.6 MB（NFCorpus）。语料规模更大时，精确扫描
+与编码的经济性会改变（此处未测 ANN 索引）。
+
+### 研究 4 的局限
+
+- 两个小型 BEIR 数据集、一个更强模型、两个神经模型都截断到 256
+  token、精确搜索、调优集 324–809 条查询。这一规模下校准/共形估计
+  不确定性宽；ECE 尤其对分箱敏感。
+- 校准路由器的特征全部来自 BM25/查询侧；稠密侧信号（如稠密分数
+  离散度）需要先运行稠密阶段，因此不能决定是否运行它，尽管可以
+  决定融合权重——此处未测。
+- 延迟是单机、有争用 CPU 上 Python + ONNX Runtime 实现的测量；它们
+  在本系统内对阶段排序，不应被引用为模型/硬件基准。
+- 迁移只在两个生物医学相邻的 BEIR 数据集之间测试；此处没有测量向
+  其他领域、语言或语料规模的迁移。
 
 ## 合成原型（次要）
 
@@ -1449,7 +2040,7 @@ python3 evaluate.py          # 重新生成合成结果表
 
 ## 项目文件、贡献与许可
 
-- [`CHANGELOG.md`](CHANGELOG.md) —— 版本历史；当前版本 0.3.0。
+- [`CHANGELOG.md`](CHANGELOG.md) —— 版本历史；当前版本 1.1.0。
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) —— 环境搭建、检查
   （`make lint`、`make test`），以及请贡献者保留的评估协议规则（只在
   调优集上调优、负结果按实测报告、README 数字必须来自 `results/` 中
@@ -1460,10 +2051,14 @@ python3 evaluate.py          # 重新生成合成结果表
   `python3 evaluate_neural.py --config config.toml` 传入。
 - [`results/`](results/) —— 记录的运行：`beir_scifact.{json,md}`（LSA
   研究）、`beir_scifact_neural.{json,md}`（MiniLM 研究）、
+  `beir_cross_dataset.{json,md}`（跨数据集/校准路由/延迟研究，1.1.0）、
   `results.{json,md}`（合成原型），以及用 `make figures` 由 JSON 文件
   渲染的 `figures/*.png`。
+- [`Dockerfile`](Dockerfile) —— 可复现镜像（Python 3.12 slim、非 root
+  用户）；默认命令运行 111 个离线测试，镜像内运行
+  `adaptive-retrieval cross` 可复现研究 4。
 - 数据和模型权重在运行时下载到被 git 忽略的 `data/` 目录，从不提交；
   复用任何数据集前，见真实数据一节的数据与许可说明。
 - 许可：本仓库代码为 [MIT](LICENSE)。数据集和模型许可是独立的，在使用
   处文档说明（上文 BEIR SciFact / NFCorpus；`all-MiniLM-L6-v2` 为
-  Apache-2.0）。
+  Apache-2.0，`bge-small-en-v1.5` 为 MIT）。

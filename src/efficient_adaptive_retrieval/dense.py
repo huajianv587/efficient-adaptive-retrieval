@@ -1,7 +1,11 @@
-"""Neural dense stage: all-MiniLM-L6-v2 encoders and exact cosine search.
+"""Neural dense stage: transformer encoders and exact cosine search.
 
-Two interchangeable backends produce embeddings from the *same* published
-weights (``sentence-transformers/all-MiniLM-L6-v2``, Apache-2.0):
+Two models are used: ``sentence-transformers/all-MiniLM-L6-v2``
+(Apache-2.0, mean pooling) and, since 1.1.0, the stronger
+``BAAI/bge-small-en-v1.5`` (MIT, CLS pooling, query instruction prefix;
+see ``config.bge_small_config``). Two interchangeable backends produce
+embeddings from the *same* published weights of whichever model is
+configured:
 
 * ``sentence-transformers`` — the reference library (pulls in PyTorch);
   install with ``pip install -e ".[neural]"``.
@@ -71,8 +75,23 @@ def l2_normalize(matrix: np.ndarray) -> np.ndarray:
     return (out[0] if squeeze else out).astype(np.float32)
 
 
-class OnnxMiniLMEncoder:
-    """all-MiniLM-L6-v2 via its ONNX export (no PyTorch required)."""
+def cls_pool(token_embeddings: np.ndarray) -> np.ndarray:
+    """CLS-token pooling: the first token embedding of each sequence.
+
+    This is the pooling configuration published in ``1_Pooling/config.json``
+    for bge-small-en-v1.5 (``pooling_mode_cls_token: true``).
+    """
+    if token_embeddings.ndim != 3:
+        raise ValueError("expected (batch, seq, dim) embeddings")
+    return token_embeddings[:, 0, :].astype(np.float64)
+
+
+class OnnxEncoder:
+    """A BERT-family embedding model via its ONNX export (no PyTorch).
+
+    Pooling follows ``config.pooling`` ("mean" for MiniLM, "cls" for bge),
+    matching each model repository's published pooling configuration.
+    """
 
     def __init__(self, config: NeuralConfig | None = None) -> None:
         self.config = config or NeuralConfig()
@@ -130,15 +149,37 @@ class OnnxMiniLMEncoder:
                 feeds["token_type_ids"] = np.array(
                     [e.type_ids for e in encodings], dtype=np.int64)
             token_embeddings = self._session.run(None, feeds)[0]
-            rows.append(l2_normalize(mean_pool(token_embeddings, attention)))
+            pooled = (cls_pool(token_embeddings) if self.config.pooling == "cls"
+                      else mean_pool(token_embeddings, attention))
+            rows.append(l2_normalize(pooled))
         stacked = np.vstack(rows)
         restored = np.empty_like(stacked)
         restored[order] = stacked
         return restored
 
 
+    def encode_queries(self, texts: list[str]) -> np.ndarray:
+        """Encode queries, applying the configured instruction prefix."""
+        prefix = self.config.query_prefix
+        return self.encode([prefix + t for t in texts] if prefix else texts)
+
+    def encode_documents(self, texts: list[str]) -> np.ndarray:
+        """Encode documents, applying the configured document prefix."""
+        prefix = self.config.doc_prefix
+        return self.encode([prefix + t for t in texts] if prefix else texts)
+
+
+# Backwards-compatible name from the MiniLM-only releases.
+OnnxMiniLMEncoder = OnnxEncoder
+
+
 class SentenceTransformersEncoder:
-    """all-MiniLM-L6-v2 via the sentence-transformers library (reference)."""
+    """Embedding model via the sentence-transformers library (reference).
+
+    Pooling is handled inside the library from the model repository's own
+    configuration; instruction prefixes from ``NeuralConfig`` are applied
+    here so both backends see identical input text.
+    """
 
     def __init__(self, config: NeuralConfig | None = None) -> None:
         self.config = config or NeuralConfig()
@@ -163,11 +204,19 @@ class SentenceTransformersEncoder:
             normalize_embeddings=True, show_progress_bar=False)
         return np.asarray(emb, dtype=np.float32)
 
+    def encode_queries(self, texts: list[str]) -> np.ndarray:
+        prefix = self.config.query_prefix
+        return self.encode([prefix + t for t in texts] if prefix else texts)
+
+    def encode_documents(self, texts: list[str]) -> np.ndarray:
+        prefix = self.config.doc_prefix
+        return self.encode([prefix + t for t in texts] if prefix else texts)
+
 
 def make_encoder(config: NeuralConfig) -> TextEncoder:
     """Build the encoder named by ``config.backend``."""
     if config.backend == "onnx":
-        return OnnxMiniLMEncoder(config)
+        return OnnxEncoder(config)
     if config.backend == "sentence-transformers":
         return SentenceTransformersEncoder(config)
     raise ValueError(f"unknown backend {config.backend!r}")  # config validates first
@@ -188,7 +237,8 @@ class ExactDenseIndex:
               encoder: TextEncoder) -> tuple[ExactDenseIndex, float]:
         """Encode the corpus; returns (index, encoding wall-clock seconds)."""
         t0 = time.perf_counter()
-        emb = encoder.encode(doc_texts)
+        encode_docs = getattr(encoder, "encode_documents", encoder.encode)
+        emb = encode_docs(doc_texts)
         elapsed = time.perf_counter() - t0
         logger.info("encoded %d documents in %.1f s (%.2f ms/doc, batch-amortised)",
                     len(doc_texts), elapsed, 1000 * elapsed / max(len(doc_texts), 1))

@@ -27,6 +27,12 @@ except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
 MINILM_MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
 # Pinned revision of the model repository used for the recorded neural run.
 MINILM_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+# Stronger dense stage added in 1.1.0: BAAI/bge-small-en-v1.5 (MIT licence,
+# 384-dim, CLS pooling per its 1_Pooling/config.json, query instruction
+# prefix per its model card). Revision pinned like MiniLM above.
+BGE_SMALL_MODEL_ID = "BAAI/bge-small-en-v1.5"
+BGE_SMALL_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,9 @@ class NeuralConfig:
     batch_size: int = 64
     max_seq_len: int = 256  # model card limit for all-MiniLM-L6-v2
     cache_dir: str = "data/model-cache"
+    pooling: str = "mean"  # "mean" (MiniLM) | "cls" (bge); ONNX backend only
+    query_prefix: str = ""  # instruction prefix prepended to queries (bge)
+    doc_prefix: str = ""  # instruction prefix prepended to documents, if any
 
     def __post_init__(self) -> None:
         if self.backend not in ("onnx", "sentence-transformers"):
@@ -49,6 +58,31 @@ class NeuralConfig:
             raise ValueError("batch_size must be >= 1")
         if not 8 <= self.max_seq_len <= 512:
             raise ValueError("max_seq_len must be in [8, 512]")
+        if self.pooling not in ("mean", "cls"):
+            raise ValueError(f"pooling must be 'mean' or 'cls', got {self.pooling!r}")
+
+
+def minilm_config(**overrides: object) -> NeuralConfig:
+    """all-MiniLM-L6-v2 preset (mean pooling, no instruction prefix)."""
+    return NeuralConfig(**overrides)  # type: ignore[arg-type]
+
+
+def bge_small_config(**overrides: object) -> NeuralConfig:
+    """bge-small-en-v1.5 preset (CLS pooling, query instruction prefix).
+
+    ``max_seq_len`` defaults to 256 here -- the same truncation budget as the
+    recorded MiniLM run, for comparability -- although the model itself
+    accepts 512; pass ``max_seq_len=512`` to use the full window.
+    """
+    values: dict[str, object] = {
+        "model_id": BGE_SMALL_MODEL_ID,
+        "revision": BGE_SMALL_REVISION,
+        "pooling": "cls",
+        "query_prefix": BGE_QUERY_PREFIX,
+        "max_seq_len": 256,
+    }
+    values.update(overrides)
+    return NeuralConfig(**values)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)

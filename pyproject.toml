@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "efficient-adaptive-retrieval"
-version = "0.3.0"
-description = "Budget-aware hybrid retrieval: BM25, LSA and MiniLM dense stages with adaptive routing, evaluated on BEIR SciFact and a controlled synthetic benchmark."
+version = "1.1.0"
+description = "Budget-aware hybrid retrieval: BM25 with LSA, MiniLM and bge-small dense stages, adaptive and calibrated routing, cross-dataset evaluation on BEIR SciFact and NFCorpus, latency profiling, and a controlled synthetic benchmark."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Huajian Jiang" }]
-keywords = ["information-retrieval", "bm25", "hybrid-search", "dense-retrieval", "beir", "adaptive-routing"]
+keywords = ["information-retrieval", "bm25", "hybrid-search", "dense-retrieval", "beir", "adaptive-routing", "calibration", "conformal-prediction"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: Scientific/Engineering :: Information Analysis",
@@ -35,7 +35,7 @@ Homepage = "https://github.com/huajianv587/efficient-adaptive-retrieval"
 Repository = "https://github.com/huajianv587/efficient-adaptive-retrieval"
 
 [tool.setuptools]
-py-modules = ["adaptive_retrieval", "beir_real", "evaluate", "evaluate_real", "evaluate_neural"]
+py-modules = ["adaptive_retrieval", "beir_real", "evaluate", "evaluate_real", "evaluate_neural", "evaluate_cross_dataset"]
 packages = ["efficient_adaptive_retrieval"]
 
 [tool.setuptools.package-dir]

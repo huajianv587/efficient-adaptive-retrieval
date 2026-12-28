@@ -144,5 +144,95 @@ def make_figures(results_dir: str | Path = "results") -> list[Path]:
         plt.close(fig)
         written.append(path)
 
+
+    # 5) Cross-dataset study (1.1.0): test nDCG@10 by dataset x dense stage.
+    cross = _load(results_dir, "beir_cross_dataset.json")
+    if cross:
+        combos = cross["combos"]
+        datasets = ["scifact", "nfcorpus"]
+        models = ["lsa-256", "minilm-l6-v2", "bge-small-en-v1.5"]
+        policies = [("bm25", "BM25"), ("dense", "Dense only"),
+                    ("union", "Union fusion"), ("adaptive", "Adaptive (margin)"),
+                    ("calibrated_router_platt", "Calibrated router"),
+                    ("oracle", "Oracle")]
+        fig, axes = plt.subplots(1, 2, figsize=(9, 4.5), sharey=True)
+        for ax, dataset in zip(axes, datasets, strict=True):
+            x = range(len(models))
+            width = 0.8 / len(policies)
+            for j, (policy, label) in enumerate(policies):
+                values = [combos[f"{dataset}__{m}"]["test_heldout"][policy]["ndcg@10"]
+                          for m in models]
+                ax.bar([i + (j - len(policies) / 2 + 0.5) * width for i in x],
+                       values, width=width, label=label)
+            ax.set_xticks(list(x), [combos[f"{dataset}__{m}"]["dense_stage"]["label"]
+                                    for m in models], fontsize=8)
+            ax.set_title(combos[f"{dataset}__{models[0]}"]["dataset"]["label"]
+                         + " test")
+            ax.grid(alpha=0.3, axis="y")
+        axes[0].set_ylabel("nDCG@10 (held-out test)")
+        axes[0].legend(fontsize=7)
+        fig.suptitle("Cross-dataset generalisation by dense stage and policy")
+        fig.tight_layout()
+        path = out_dir / "cross_dataset_ndcg.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        written.append(path)
+
+        # 6) Reliability diagram for the calibrated router (Platt), neural stages.
+        fig, axes = plt.subplots(1, 2, figsize=(9, 4.2), sharex=True, sharey=True)
+        for ax, dataset in zip(axes, datasets, strict=True):
+            ax.plot([0, 1], [0, 1], color="black", linewidth=0.8,
+                    linestyle="--", label="perfect calibration")
+            for model_key, marker in (("minilm-l6-v2", "o"),
+                                      ("bge-small-en-v1.5", "s")):
+                cal = combos[f"{dataset}__{model_key}"]["calibration"]
+                for kind, style in (("test_raw", ":"), ("test_platt", "-")):
+                    bins = [b for b in cal[kind]["reliability_bins"] if b["count"]]
+                    ax.plot([b["mean_predicted"] for b in bins],
+                            [b["observed_rate"] for b in bins],
+                            marker=marker, linestyle=style,
+                            label=f"{model_key} {'raw' if kind == 'test_raw' else 'Platt'}")
+            ax.set_xlabel("Mean predicted P(fusion helps)")
+            ax.set_title(combos[f"{dataset}__minilm-l6-v2"]["dataset"]["label"]
+                         + " test")
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=7)
+        axes[0].set_ylabel("Observed fraction where fusion helps")
+        fig.suptitle("Routing-probability calibration (reliability diagram)")
+        fig.tight_layout()
+        path = out_dir / "calibration_reliability.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        written.append(path)
+
+        # 7) Single-query latency profile (mean, log scale) per neural combo.
+        stages = [("bm25_search", "BM25"), ("query_encode_single", "Encode"),
+                  ("dense_scan_exact", "Dense scan"),
+                  ("fusion_union_blend", "Fusion"),
+                  ("end_to_end_always_fuse", "E2E always"),
+                  ("end_to_end_adaptive", "E2E adaptive")]
+        fig, ax = plt.subplots(figsize=(9, 4.5))
+        labels, x = [], range(len(stages))
+        width = 0.8 / 4
+        combo_keys = [f"{ds}__{m}" for ds in datasets
+                      for m in ("minilm-l6-v2", "bge-small-en-v1.5")]
+        for j, key in enumerate(combo_keys):
+            prof = combos[key]["latency_profile_test_queries"]
+            values = [prof[stage]["mean_ms"] for stage, _ in stages]
+            ax.bar([i + (j - 1.5) * width for i in x], values, width=width,
+                   label=key.replace("__", " / "))
+            labels.append(key)
+        ax.set_xticks(list(x), [label for _, label in stages], fontsize=8)
+        ax.set_yscale("log")
+        ax.set_ylabel("Mean single-query latency (ms, log scale)")
+        ax.set_title("Latency profile by stage (batch=1, test queries)")
+        ax.grid(alpha=0.3, axis="y")
+        ax.legend(fontsize=7)
+        fig.tight_layout()
+        path = out_dir / "latency_profile.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        written.append(path)
+
     logger.info("wrote %d figures to %s", len(written), out_dir)
     return written

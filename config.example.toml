@@ -21,3 +21,9 @@ backend = "onnx"    # or "sentence-transformers"
 batch_size = 64
 max_seq_len = 256
 cache_dir = "data/model-cache"
+pooling = "mean"    # "mean" (MiniLM) | "cls" (bge-small-en-v1.5)
+query_prefix = ""   # bge: "Represent this sentence for searching relevant passages: "
+doc_prefix = ""
+# The cross-dataset study (adaptive-retrieval cross) uses the pinned
+# MiniLM and bge-small-en-v1.5 presets from config.py regardless of this
+# section; this section configures the single-model neural study.

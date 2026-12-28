@@ -1,9 +1,10 @@
 """Command-line interface: ``adaptive-retrieval <command>``.
 
 Commands: ``info``, ``synthetic``, ``beir`` (LSA stage), ``neural``
-(MiniLM stage), ``figures``. The flat scripts (``evaluate.py``,
-``evaluate_real.py``, ``evaluate_neural.py``) remain as equivalent
-entry points.
+(MiniLM stage), ``cross`` (SciFact + NFCorpus, LSA/MiniLM/bge stages,
+calibrated routing, latency profiling), ``figures``. The flat scripts
+(``evaluate.py``, ``evaluate_real.py``, ``evaluate_neural.py``,
+``evaluate_cross_dataset.py``) remain as equivalent entry points.
 """
 
 from __future__ import annotations
@@ -21,7 +22,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="adaptive-retrieval",
         description="Budget-aware hybrid retrieval experiments "
-                    "(BM25 / LSA / MiniLM with adaptive routing).")
+                    "(BM25 / LSA / MiniLM / bge with adaptive and "
+                    "calibrated routing).")
     parser.add_argument("--version", action="version",
                         version=f"efficient-adaptive-retrieval {__version__}")
     parser.add_argument("--config", type=Path, default=None,
@@ -46,6 +48,20 @@ def build_parser() -> argparse.ArgumentParser:
                           default=None)
     p_neural.add_argument("--lam", type=float, default=None)
     p_neural.add_argument("--cv-folds", type=int, default=None)
+
+    p_cross = sub.add_parser(
+        "cross", help="cross-dataset study: SciFact + NFCorpus, "
+                      "LSA/MiniLM/bge stages, calibrated routing, profiling")
+    p_cross.add_argument("--data-dir", default=None)
+    p_cross.add_argument("--results-dir", default=None)
+    p_cross.add_argument("--datasets", nargs="+",
+                         choices=["scifact", "nfcorpus"], default=None)
+    p_cross.add_argument("--models", nargs="+",
+                         choices=["lsa-256", "minilm-l6-v2", "bge-small-en-v1.5"],
+                         default=None)
+    p_cross.add_argument("--lam", type=float, default=None)
+    p_cross.add_argument("--no-profile", action="store_true",
+                         help="skip single-query latency profiling")
 
     p_fig = sub.add_parser("figures", help="render figures from results/*.json")
     p_fig.add_argument("--results-dir", default=None)
@@ -101,6 +117,30 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("test nDCG@10: bm25=%.4f dense=%.4f union=%.4f adaptive=%.4f",
                     test["bm25"]["ndcg@10"], test["dense"]["ndcg@10"],
                     test["union"]["ndcg@10"], test["adaptive"]["ndcg@10"])
+        return 0
+
+    if args.command == "cross":
+        config = _override(config, data_dir=args.data_dir,
+                           results_dir=args.results_dir, lam=args.lam)
+        from efficient_adaptive_retrieval.cross_dataset import (
+            DATASET_SPECS,
+            MODEL_SPECS,
+            run_cross_dataset_evaluation,
+        )
+
+        results = run_cross_dataset_evaluation(
+            config,
+            datasets=tuple(args.datasets or DATASET_SPECS),
+            models=tuple(args.models or MODEL_SPECS),
+            profile=not args.no_profile)
+        for key, combo in results["combos"].items():
+            test = combo["test_heldout"]
+            logger.info("%s test nDCG@10: bm25=%.4f union=%.4f adaptive=%.4f "
+                        "calibrated=%.4f oracle=%.4f", key,
+                        test["bm25"]["ndcg@10"], test["union"]["ndcg@10"],
+                        test["adaptive"]["ndcg@10"],
+                        test["calibrated_router_platt"]["ndcg@10"],
+                        test["oracle"]["ndcg@10"])
         return 0
 
     if args.command == "figures":

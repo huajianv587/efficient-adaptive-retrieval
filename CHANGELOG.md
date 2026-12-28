@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.1.0 — 2026-12-28
+
+- Cross-dataset generalisation (Study 4): BEIR NFCorpus (3,633 docs; dev
+  324 tuning queries, test 323 held-out) alongside SciFact, for three dense
+  stages (TF-IDF/LSA-256, all-MiniLM-L6-v2, and the stronger
+  BAAI/bge-small-en-v1.5, MIT, CLS pooling with query instruction prefix,
+  pinned revision, ONNX backend). Union-candidate blend fusion throughout.
+  Transfer evaluation applies each dataset's tuned alpha/tau and calibrated
+  router unchanged to the other dataset's test split
+  (`evaluate_cross_dataset.py`, `adaptive-retrieval cross`,
+  `results/beir_cross_dataset.*`).
+- Calibration/uncertainty for routing: logistic router predicting
+  P(fusion helps) from pre-dense features, Platt/isotonic calibration fitted
+  on out-of-fold tuning predictions, ECE/MCE/Brier/log-loss/AUROC/AP and
+  reliability bins on the held-out split; ridge gain regressor with
+  expected-utility routing and split-conformal gain intervals with measured
+  held-out coverage (`src/efficient_adaptive_retrieval/calibration.py`).
+- Latency profiling: single-query (batch=1) per-stage and end-to-end
+  latencies (mean/p50/p90/p95/p99) with machine context, batch-amortised
+  encoding reported separately, index build time and memory
+  (`src/efficient_adaptive_retrieval/profiling.py`).
+- Generalised ONNX encoder (mean/CLS pooling, query/document instruction
+  prefixes; `OnnxMiniLMEncoder` kept as a backwards-compatible alias),
+  embedding cache under `data/embedding-cache/` (git-ignored).
+- Dockerfile + .dockerignore (default CMD runs the offline test suite);
+  three new figures (cross-dataset nDCG, calibration
+  reliability, latency profile) generated from the result JSON.
+- Test suite expanded to 111 tests (calibration, profiling, cross-dataset
+  mechanics, config presets, CLS pooling), still fully offline.
+
 ## 0.3.0 — 2026-12-28
 
 - Installable package (`pyproject.toml`, `src/efficient_adaptive_retrieval/`)
